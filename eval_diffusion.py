@@ -403,6 +403,12 @@ def main(cfg):
   save_traj = bool(cfg.get("save_trajectory", False))
   if save_traj and (cfg.get("layer_stages") or model.colour_separate):
     raise SystemExit("save_trajectory: not with layer_stages / a colour_noise separate run")
+  if cfg.get("visible_steps") is not None:   # checked here, before any sampling (GSDiffusionModel.sample raises too)
+    vs = int(cfg.visible_steps)
+    if cfg.get("hidden_shift") is not None or cfg.get("layer_stages") or model.colour_separate:
+      raise SystemExit("visible_steps: not with hidden_shift / layer_stages / a colour_noise separate run")
+    if vs < 1 or any(int(st) < vs for _, st in outs):
+      raise SystemExit(f"visible_steps {vs}: must be >= 1 and <= every sampler step count ({sorted({int(st) for _, st in outs})})")
   traj_dtype = np.dtype(str(cfg.get("trajectory_dtype", "float16")))
   traj_rows = {s: [] for s in outs}
 
@@ -480,6 +486,7 @@ def main(cfg):
                                  project=project, floor=floor, inject=inject, t_min=float(cfg.get("sampler_t_min", 0.0)), lock=lock,
                                  hidden_shift=cfg.get("hidden_shift"),
                                  **({"hidden_shift_grid": cfg.hidden_shift_grid} if cfg.get("hidden_shift_grid") else {}),
+                                 **({"visible_steps": int(cfg.visible_steps)} if cfg.get("visible_steps") is not None else {}),
                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}),
                                  **({"trajectory": rec} if rec is not None else {}))
                 if rec is not None:
@@ -488,6 +495,7 @@ def main(cfg):
                            {**key, "target_views": [int(v) for v in item["target_views"]], "seeds": [int(v) for v in seeds],
                             "steps": int(steps), "hidden_shift": cfg.get("hidden_shift"),
                             "hidden_shift_grid": cfg.get("hidden_shift_grid") or "visible",
+                            "visible_steps": cfg.get("visible_steps"),
                             "t_min": float(cfg.get("sampler_t_min", 0.0)), "samples": K, "dtype": str(traj_dtype),
                             "x0_hat_index": "x0_hat[k] is the model's prediction from x_t[k] at t[k], k = 0 .. steps - 1; "
                                             "x_t[0] = the pure noise, x_t[steps] = the output"})

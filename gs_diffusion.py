@@ -1882,7 +1882,8 @@ class GSDiffusionModel(nn.Module):
 
   @torch.no_grad()
   def sample(self, image, hit, seeds=None, steps=None, project=None, floor=None, guidance=None, inject=None, t_min=0.0,
-             lock=None, colour_schedule=None, hidden_shift=None, trajectory=None, hidden_shift_grid="visible"):
+             lock=None, colour_schedule=None, hidden_shift=None, trajectory=None, hidden_shift_grid="visible",
+             visible_steps=None):
     """20 Euler steps of the flow from pure noise -> the Gaussian dict. The noise of volume i is a function of seeds[i] (default:
     eval_seed + i): reproducible. Invalid slots stay at the noise. project: applied to every step's x0 prediction before it is used
     (e.g. format_projection; the last step's x0 prediction is the output).
@@ -1923,6 +1924,14 @@ class GSDiffusionModel(nn.Module):
       raise ValueError("trajectory: not with a colour_noise separate model")
     if hidden_shift_grid not in ("visible", "hidden"):
       raise ValueError(f"hidden_shift_grid must be visible or hidden, got {hidden_shift_grid!r}")
+    if visible_steps is not None:
+      if hidden_shift is not None:
+        raise ValueError("visible_steps: not with hidden_shift (two different per-layer schedules)")
+      if colour_schedule is not None or self.colour_separate:
+        raise ValueError("visible_steps: not with colour_schedule / a colour_noise separate model")
+      if int(visible_steps) != visible_steps or not 1 <= int(visible_steps) <= (steps or self.steps):
+        raise ValueError(f"visible_steps must be an integer in 1 .. steps ({steps or self.steps}), got {visible_steps!r}")
+      visible_steps = int(visible_steps)
     if hidden_shift is not None and (colour_schedule is not None or self.colour_separate):
       raise ValueError("hidden_shift: not with colour_schedule / a colour_noise separate model")
     if colour_schedule is not None and not self.colour_separate:
@@ -1950,6 +1959,9 @@ class GSDiffusionModel(nn.Module):
         ts_l[:, 1:] = (al * ts / (1 + (al - 1) * ts))[:, None]
       else:   # flipped: the occluded layers on the uniform grid, layer 0 on f_{1/alpha}
         ts_l[:, 0] = ts / (al - (al - 1) * ts)
+    if visible_steps is not None:   # layer 0 linear over the first V steps, then 0 (locked below); layers 1.. on ts
+      ts_l[:, 0] = 0.0
+      ts_l[:visible_steps + 1, 0] = torch.linspace(1.0, 0.0, visible_steps + 1, device=image.device)
     pack = self.pack(hit)   # the same tokens at every step
     if inject is not None:
       inj_x0, fields = inject
@@ -1986,7 +1998,11 @@ class GSDiffusionModel(nn.Module):
         trajectory(step=i, t=ts_l[i], x=x, x0_hat=x0_hat)
       dt = t5 - ts_l[i + 1][None, :, None, None, None]
       x_next = x - dt * (x - x0_hat) / (t5.clamp(min=t_min) if t_min > 0 else t5)
-      x = x_next if lock is None else torch.where(free[None, :, None, None, None], x_next, x)
+      move = free
+      if visible_steps is not None and i >= visible_steps:   # layer 0 finished after step V: kept exactly (its dt is 0, its t 0)
+        move = free.clone()
+        move[0] = False
+      x = x_next if move is free and lock is None else torch.where(move[None, :, None, None, None], x_next, x)
     if trajectory is not None:
       trajectory(step=steps, t=ts_l[steps], x=x, x0_hat=None)
     return self.decode(x, floor)

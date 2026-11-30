@@ -34,6 +34,8 @@ hidden_shift: null        # Modality Forcing's sampling schedule (GSDiffusionMod
 hidden_shift_grid: visible # with hidden_shift: which stream the steps are uniform in. visible: layer 0 on the plain grid (above);
                           # hidden (flipped): layers 1.. on the plain grid tau, layer 0 on tau / (alpha - (alpha - 1) tau) -- the same
                           # (t_visible, t_hidden) path with the steps placed uniformly in t_hidden (the visible layer denoises first)
+visible_steps: null       # V: layer 0 (visible) linear from t = 1 to 0 over the first V steps, then locked (kept exactly, given at t = 0);
+                          # layers 1.. linear over all the steps. Not with hidden_shift; V <= every steps value; null: lockstep
 colour_schedule: null     # diffusion.colour_noise separate runs only: the sampler's colour schedule, e.g. 'colour_schedule={kind:first,f:0.25}'
                           # (colour 1 -> 0 linearly over the first fraction f of the steps; f: 1/N = finished after step 1, the
                           # one-step anchor) | '{kind:power,gamma:2}' (t_c = t_g ** gamma); null: power gamma 1 (t_c = t_g)
