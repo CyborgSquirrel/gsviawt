@@ -1882,7 +1882,7 @@ class GSDiffusionModel(nn.Module):
 
   @torch.no_grad()
   def sample(self, image, hit, seeds=None, steps=None, project=None, floor=None, guidance=None, inject=None, t_min=0.0,
-             lock=None, colour_schedule=None, hidden_shift=None, trajectory=None):
+             lock=None, colour_schedule=None, hidden_shift=None, trajectory=None, hidden_shift_grid="visible"):
     """20 Euler steps of the flow from pure noise -> the Gaussian dict. The noise of volume i is a function of seeds[i] (default:
     eval_seed + i): reproducible. Invalid slots stay at the noise. project: applied to every step's x0 prediction before it is used
     (e.g. format_projection; the last step's x0 prediction is the output).
@@ -1910,6 +1910,10 @@ class GSDiffusionModel(nn.Module):
     the visible layer 0 as the leading stream: layer 0 follows t = linspace(1, 0) and layers 1.. follow the SD3 shift of it,
     t_h = alpha t / (1 + (alpha - 1) t) (alpha > 1: the occluded layers stay noisier, MF's default alpha 32); each layer takes the exact
     Euler step with its own dt, the model given the per-layer t; the guidance interval is checked on layer 0's t.
+    hidden_shift_grid (with hidden_shift only): which stream's t the steps are uniform in. "visible" (the default, as above): layer 0
+    on t = linspace(1, 0), layers 1.. on f_alpha(t). "hidden" (the flipped schedule): layers 1.. on tau = linspace(1, 0) and layer 0 on
+    the inverse map f_{1/alpha}(tau) = tau / (alpha - (alpha - 1) tau) -- the same (t_visible, t_hidden) path, only the steps are placed
+    uniformly in t_hidden (the visible layer denoises in the first few steps).
     trajectory (None: nothing extra; an observer only, the sample is the same with or without it): called as
     trajectory(step=k, t=t_k, x=x_k, x0_hat=x0_hat_k) at every step k = 0 .. steps - 1 with the state the model is given (normalized,
     (B, L, C, H, W), after inject / lock; k = 0: the pure noise), its per-layer schedule t (L,) (locked layers: the model is given 0)
@@ -1917,6 +1921,8 @@ class GSDiffusionModel(nn.Module):
     x0) and x0_hat=None. The tensors are the sampler's own (not to be modified in place: copy them)."""
     if trajectory is not None and self.colour_separate:
       raise ValueError("trajectory: not with a colour_noise separate model")
+    if hidden_shift_grid not in ("visible", "hidden"):
+      raise ValueError(f"hidden_shift_grid must be visible or hidden, got {hidden_shift_grid!r}")
     if hidden_shift is not None and (colour_schedule is not None or self.colour_separate):
       raise ValueError("hidden_shift: not with colour_schedule / a colour_noise separate model")
     if colour_schedule is not None and not self.colour_separate:
@@ -1940,7 +1946,10 @@ class GSDiffusionModel(nn.Module):
     ts_l = ts[:, None].repeat(1, l)   # (steps + 1, L): every layer's t at every step
     if hidden_shift is not None:
       al = float(hidden_shift)
-      ts_l[:, 1:] = (al * ts / (1 + (al - 1) * ts))[:, None]
+      if hidden_shift_grid == "visible":
+        ts_l[:, 1:] = (al * ts / (1 + (al - 1) * ts))[:, None]
+      else:   # flipped: the occluded layers on the uniform grid, layer 0 on f_{1/alpha}
+        ts_l[:, 0] = ts / (al - (al - 1) * ts)
     pack = self.pack(hit)   # the same tokens at every step
     if inject is not None:
       inj_x0, fields = inject
@@ -1958,7 +1967,7 @@ class GSDiffusionModel(nn.Module):
       free[list(lock_layers)] = False
       x = torch.where(free[None, :, None, None, None], x, lock_x0.to(x.dtype).expand_as(x))
     for i in range(steps):
-      t = ts[i]
+      t = ts_l[i, 0]   # layer 0's t (the guidance interval's)
       t_l = ts_l[i][None].expand(b, l) if lock is None else torch.where(free[None], ts_l[i][None], torch.zeros_like(t)).expand(b, l)
       t5 = ts_l[i][None, :, None, None, None]   # per layer, for the state updates
       if inject is not None and inj_x0 is not None:

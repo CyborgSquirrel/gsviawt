@@ -479,6 +479,7 @@ def main(cfg):
                 g = model.sample(image.expand(K, *image.shape[1:]), hit.expand(K, *hit.shape[1:]), seeds=seeds, steps=steps,
                                  project=project, floor=floor, inject=inject, t_min=float(cfg.get("sampler_t_min", 0.0)), lock=lock,
                                  hidden_shift=cfg.get("hidden_shift"),
+                                 **({"hidden_shift_grid": cfg.hidden_shift_grid} if cfg.get("hidden_shift_grid") else {}),
                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}),
                                  **({"trajectory": rec} if rec is not None else {}))
                 if rec is not None:
@@ -486,6 +487,7 @@ def main(cfg):
                   rec.save(os.path.join(tdir, f"{set_name}_{i}.npz"), traj_dtype,
                            {**key, "target_views": [int(v) for v in item["target_views"]], "seeds": [int(v) for v in seeds],
                             "steps": int(steps), "hidden_shift": cfg.get("hidden_shift"),
+                            "hidden_shift_grid": cfg.get("hidden_shift_grid") or "visible",
                             "t_min": float(cfg.get("sampler_t_min", 0.0)), "samples": K, "dtype": str(traj_dtype),
                             "x0_hat_index": "x0_hat[k] is the model's prediction from x_t[k] at t[k], k = 0 .. steps - 1; "
                                             "x_t[0] = the pure noise, x_t[steps] = the output"})
