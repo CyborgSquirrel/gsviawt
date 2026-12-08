@@ -772,7 +772,8 @@ class GSLightningModule(pl.LightningModule):
           f"would not match. Resume with the checkpoint's own encoding, e.g. diffusion.scale_encoding.scale_order="
           f"{saved['scale_order']} diffusion.scale_encoding.scale_floor_px={saved['scale_floor_px'] if saved['scale_floor_px'] is not None else 'null'}"
           f" diffusion.scale_encoding.scale_floor_mode={saved['scale_floor_mode']} diffusion.scale_encoding.rot_form={saved['rot_form']}")
-      check_corrector_state(self.model, checkpoint["state_dict"], "the checkpoint")   # before the EMA (which only warns)
+      if "state_dict" in checkpoint:   # before the EMA (which only warns)
+        check_corrector_state(self.model, checkpoint["state_dict"], "the checkpoint")
     if self.ema is not None and "ema" in checkpoint:
       self.ema.load_state_dict(checkpoint["ema"])
       self._ema_fresh = False
