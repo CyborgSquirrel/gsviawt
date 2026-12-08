@@ -1,0 +1,31 @@
+# floater_layers.py: per depth-peel layer, where a diffusion sample's floaters / haze / surface-covering Gaussians come from, from
+# eval_diffusion.py +save_gaussians=true outputs (one eval dir per run).
+runs: ???                # {<label>: <eval out dir>}: <dir>/steps<N>/{volumes.csv, gaussians/<set>_<volume>.npz}
+steps: [2, 5, 20, 50]    # the step counts to read (method "sample" at each, labelled N=<steps>)
+fit_steps: 2             # the "fit" (the decoded target grid) is read from this step count's files (it is the same in every one)
+sets: ???                # {<set name>: <render h5 the eval read the set from>}: the run's corpus_*.h5 (in the eval dir) for the
+                         # val_views_* sets of a data.shards run, the extra set's own source_h5 for an extra set
+extra_view_nums: [45, 46, 47, 48, 49]   # besides the eval's source and target views, these views of the volume's mesh (view_num)
+num_layers: 6
+dilate_px: 3             # outside-silhouette alpha: the GT silhouette (alpha > 0.5) dilated by this many pixels (a square)
+front_rel_tol: 0.01      # depth test: a hidden-layer Gaussian is in front of the visible surface when its centre's depth is below
+                         # layer 0's rendered depth at its pixel by more than this fraction
+topk: [1000, 10000]      # layer histogram of the top-k Gaussians by share_out (over white, summed over all views)
+volume_limit: null       # per set at most this many volumes (the first ones of volumes.csv); null: all
+check_psnr_tol: 0.01     # fg_psnr (target views, over black, as eval_diffusion) re-rendered here must match volumes.csv within this
+pictures:
+  runs: null             # labels of the runs to pick picture volumes from (null: the first run); [] = no pictures
+  steps: 50              # pick by this step count's sample: per set the volume with the largest share_out (white), + extra
+  per_set: 1
+  extra: []              # more volumes [[set, volume], ...]
+  show_steps: [2, 50]
+  topk: 1000
+out: ???                 # rows_<run>.jsonl (one line per set, volume, method; resumable), pictures/*.png
+hydra:
+  output_subdir: null
+  run:
+    dir: .
+defaults:
+  - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: disabled
