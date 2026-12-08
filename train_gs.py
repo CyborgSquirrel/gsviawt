@@ -122,6 +122,20 @@ def probe_config(cfg):
 CATALOG_ROW = "__catalog_row"   # the row-index column catalog_transform's expression must keep
 
 
+def check_corrector_state(model, state_dict, what):
+  """A diffusion.corrector model must not be loaded from a state_dict without the corrector's weights (a checkpoint trained without
+  it: the corrector would silently stay at its init), nor a model without it from one with them. state_dict: the Lightning module's
+  (keys model.*)."""
+  has = any(k.startswith("model.corrector.") for k in state_dict)
+  want = bool(getattr(model, "has_corrector", False))
+  if want and not has:
+    raise SystemExit(f"{what} has no corrector weights (model.corrector.*): it was trained without diffusion.corrector; this "
+                     "config has diffusion.corrector.enabled=true")
+  if has and not want:
+    raise SystemExit(f"{what} has corrector weights (model.corrector.*), this config has no diffusion.corrector: use the run's "
+                     "own config (diffusion.corrector.enabled=true)")
+
+
 def catalog_transform_keys(df, expr):
   """The (mesh_id, view_idx) keys of the catalogue rows data.catalog_transform keeps: `expr` is a Python expression evaluated with
   `df` (the catalogue dataframe, plus a row-index column CATALOG_ROW) and `pl` (polars) in scope, which must return a DataFrame of
@@ -715,8 +729,9 @@ class GSLightningModule(pl.LightningModule):
     if not modules:
       params = self.model.parameters()
     else:
+      corrector = getattr(self.model, "has_corrector", False)   # diffusion.corrector: its head trains with the head's settings
       params = [
-        {"params": self.model.head.parameters()},
+        {"params": [*self.model.head.parameters(), *(self.model.corrector.parameters() if corrector else ())]},
         *({"params": [p for p in module.parameters() if p.requires_grad], **groups[name]} for name, module in modules.items()),
       ]
     out["optimizer"] = hydra.utils.instantiate(self.cfg.optim)(params)
@@ -757,6 +772,7 @@ class GSLightningModule(pl.LightningModule):
           f"would not match. Resume with the checkpoint's own encoding, e.g. diffusion.scale_encoding.scale_order="
           f"{saved['scale_order']} diffusion.scale_encoding.scale_floor_px={saved['scale_floor_px'] if saved['scale_floor_px'] is not None else 'null'}"
           f" diffusion.scale_encoding.scale_floor_mode={saved['scale_floor_mode']} diffusion.scale_encoding.rot_form={saved['rot_form']}")
+      check_corrector_state(self.model, checkpoint["state_dict"], "the checkpoint")   # before the EMA (which only warns)
     if self.ema is not None and "ema" in checkpoint:
       self.ema.load_state_dict(checkpoint["ema"])
       self._ema_fresh = False
@@ -803,11 +819,13 @@ class GSLightningModule(pl.LightningModule):
     self.log(name, value, batch_size=batch_size, add_dataloader_idx=False)
 
   def _diffusion_losses(self, batch, seeded=False):
-    """(loss, parts, counts, x0_hat, t); seeded: the timesteps and noise of each volume are a function of the volume (validation)."""
+    """(loss, parts, counts, x0_hat, t); seeded: the timesteps and noise of each volume are a function of the volume (validation).
+    diffusion.corrector: a sixth element, the corrector's loss dict (GSDiffusionModel.training_loss(corrector=True))."""
     image, hit, seeds, _ = self.model.inputs(batch, self.device)
     x0_in = batch.get("x0_input_raw")   # augment.slot_shuffle_target canonical (training items only): the shuffled grid, noised
+    corr = {"corrector": True} if getattr(self.model, "has_corrector", False) else {}
     return self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds if seeded else None, return_pred=True,
-                                    x0_input_raw=None if x0_in is None else x0_in.to(self.device))
+                                    x0_input_raw=None if x0_in is None else x0_in.to(self.device), **corr)
 
   def _photom_active(self):
     """diffusion.photom is on, and the train clock is past its start_seconds."""
@@ -817,7 +835,7 @@ class GSLightningModule(pl.LightningModule):
     seconds = self.clock.seconds() if self.clock is not None else 0.0
     return seconds >= float(p.start_seconds)
 
-  def _diffusion_photom(self, stage, batch, x0_hat, t, log=None, cond_drop=None):
+  def _diffusion_photom(self, stage, batch, x0_hat, t, log=None, cond_drop=None, key="loss/photom"):
     """The photometric loss of the diffusion model's x0 prediction (at the timesteps t), rendered: per volume, only the volumes
     whose timestep, reduced over the layers by diffusion.photom.t_reduce (max: the noisiest layer, mean, layer0), is in
     diffusion.photom.t_range count (a mean over them; zero when there is none). Logs <prefix>/photom[_l1|_dssim] (over the
@@ -825,23 +843,24 @@ class GSLightningModule(pl.LightningModule):
     train/loss/photom and <set>/<name>/loss/photom are one quantity. log: called instead of _log_metric (the train step holds
     its logs until the step is accepted). Returns the loss (with its graph). cond_drop: the (B,) mask of the samples trained with
     the null image condition (diffusion.cond_dropout): the same renders' loss is also logged over the conditioned / dropped
-    volumes that count, as <prefix>/photom_cond[_<term>] / photom_uncond[_<term>] (the loss itself is unchanged)."""
+    volumes that count, as <prefix>/photom_cond[_<term>] / photom_uncond[_<term>] (the loss itself is unchanged). key: the logged
+    names' stem (loss/photom; diffusion.corrector's prediction: loss/photom_corr, its _frac, _cond, ... alike)."""
     log = log or self._log_metric
     lo, hi = self.cfg.diffusion.photom.t_range
     reduce = self.cfg.diffusion.photom.t_reduce
     tv = {"max": lambda: t.amax(dim=1), "mean": lambda: t.mean(dim=1), "layer0": lambda: t[:, 0]}[reduce]()   # (B,)
     keep = ((tv >= float(lo)) & (tv <= float(hi))).float()
-    log(stage, "loss/photom_frac", keep.mean(), batch["batch_size"])
+    log(stage, f"{key}_frac", keep.mean(), batch["batch_size"])
     gauss = self.model.decode(x0_hat, self.model.floor_context(batch, self.device))
     if cond_drop is None:
-      return self._render_photom(stage, batch, gauss, keep, "loss/photom", log)
+      return self._render_photom(stage, batch, gauss, keep, key, log)
     if keep.sum() == 0:
       return torch.zeros((), device=self.device)
     per = self._photom_per_volume(batch, gauss)
     dropped = cond_drop.to(keep.device, keep.dtype)
-    self._log_photom(stage, per, keep * (1 - dropped), "loss/photom_cond", log)
-    self._log_photom(stage, per, keep * dropped, "loss/photom_uncond", log)
-    return self._log_photom(stage, per, keep, "loss/photom", log)
+    self._log_photom(stage, per, keep * (1 - dropped), f"{key}_cond", log)
+    self._log_photom(stage, per, keep * dropped, f"{key}_uncond", log)
+    return self._log_photom(stage, per, keep, key, log)
 
   def _render_photom(self, stage, batch, gauss, keep, key, log=None):
     """loss.photom (L1 + D-SSIM on the views of loss.photom.for, against the dataset's rendered images) of the Gaussian dict gauss,
@@ -894,15 +913,26 @@ class GSLightningModule(pl.LightningModule):
     """WT's loss: the squared distance of the predicted x0 to x0 on the valid slots. A loss above `factor` times its running
     average is skipped (no optimizer step), as in WT's recipe, and so is a non-finite one (gs_diffusion.SpikeSkip)."""
     B = batch["batch_size"]
-    loss, parts, counts, x0_hat, t = self._diffusion_losses(batch)
+    loss, parts, counts, x0_hat, t, *corr = self._diffusion_losses(batch)
+    corr = corr[0] if corr else None   # diffusion.corrector: the corrector's loss dict
     # diffusion.cond_dropout (p > 0 only): the (B,) mask of the samples whose image condition was the null this step
     cond_drop = parts.pop("cond_drop", None)
     x0_loss = loss.detach()
-    loss = float(self.cfg.diffusion.get("x0_weight", 1.0)) * loss   # 0: the x0 loss is only logged (diffusion.photom alone trains)
+    x0_weight = float(self.cfg.diffusion.get("x0_weight", 1.0))
+    loss = x0_weight * loss   # 0: the x0 loss is only logged (diffusion.photom alone trains)
     held = []   # the rendering loss's logs: like train/loss and the x0 loss's, accepted steps only
-    if self._photom_active():
-      loss = loss + float(self.cfg.diffusion.photom.weight) * self._diffusion_photom(
-        "train", batch, x0_hat, t, log=lambda *a: held.append(a), **({"cond_drop": cond_drop} if cond_drop is not None else {}))
+    hold = lambda *a: held.append(a)
+    cd = {"cond_drop": cond_drop} if cond_drop is not None else {}
+    # diffusion.corrector.photom: both (the rendering loss on the denoiser's AND the corrector's prediction) | corrector (on the
+    # corrector's only: the denoiser trains on its x0 loss alone)
+    photom_d = corr is None or self.model.corrector_cfg["photom"] == "both"
+    if self._photom_active() and photom_d:
+      loss = loss + float(self.cfg.diffusion.photom.weight) * self._diffusion_photom("train", batch, x0_hat, t, log=hold, **cd)
+    if corr is not None:   # Correction Training: + lambda_corr (1) x (the corrector's x0 loss [+ its rendering loss])
+      loss = loss + x0_weight * corr["loss"]
+      if self._photom_active():
+        loss = loss + float(self.cfg.diffusion.photom.weight) * self._diffusion_photom(
+          "train", batch, corr["x0_hat"], t, log=hold, key="loss/photom_corr", **cd)
     value = float(loss.detach())
     skipped = self.spike_skip.check(value)
     self._log_metric("train", "skipped", float(skipped), B)
@@ -917,6 +947,9 @@ class GSLightningModule(pl.LightningModule):
     self._log_metric("train", "loss", loss.detach(), B)
     self._log_metric("train", "loss/x0", x0_loss, B)   # like train/loss and its parts: accepted steps only
     self._log_parts("train", "loss/x0", parts, counts)   # the validations' keys: <set>/<name>/loss/x0/<part>
+    if corr is not None:   # the corrector's x0 loss (loss/x0 stays the denoiser's)
+      self._log_metric("train", "loss/x0_corr", corr["loss"].detach(), B)
+      self._log_parts("train", "loss/x0_corr", corr["parts"], corr["counts"])
     if cond_drop is not None:
       self._log_metric("train", "cond_dropped", cond_drop.float().mean(), B)   # the realized fraction of null-condition samples
     for a in held:
@@ -927,11 +960,16 @@ class GSLightningModule(pl.LightningModule):
   def _diffusion_val_loss(self, stage, batch):
     """The same loss on a validation batch. The timesteps and noise of a volume are a function of the volume (its source view and
     diffusion.eval_seed), so every validation scores each volume at the same noise levels, whatever the subset or the order."""
-    loss, parts, counts, x0_hat, t = self._diffusion_losses(batch, seeded=True)
+    loss, parts, counts, x0_hat, t, *corr = self._diffusion_losses(batch, seeded=True)
     self._log_metric(stage, "loss/x0", loss.detach(), batch["batch_size"])
     self._log_parts(stage, "loss/x0", parts, counts)
+    if corr:   # diffusion.corrector: its x0 loss, and below its rendering term (on the same seeded timesteps and noise)
+      self._log_metric(stage, "loss/x0_corr", corr[0]["loss"].detach(), batch["batch_size"])
+      self._log_parts(stage, "loss/x0_corr", corr[0]["parts"], corr[0]["counts"])
     if self.cfg.diffusion.photom.enabled and self.cfg.diffusion.photom.validate:
       self._diffusion_photom(stage, batch, x0_hat, t)   # the training's own rendering term, gated the same way
+      if corr:
+        self._diffusion_photom(stage, batch, corr[0]["x0_hat"], t, key="loss/photom_corr")
     if self.cfg.diffusion.get("val_t"):
       self._diffusion_val_t(stage, batch)
     if probe_config(self.cfg) is not None:

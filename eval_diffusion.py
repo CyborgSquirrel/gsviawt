@@ -51,7 +51,9 @@ Not in conf/eval_diffusion.yaml (so a default eval's summary.json config stays a
                        on the hit slots), <set>_<volume>_gaussians.npz (save_gaussians: "sample" = the eval's sample, "x0_hat_last"
                        = the last step's x0 prediction decoded) and trajectory/metrics.csv (every METRIC of x_t and of x0_hat
                        decoded, per step, at the volume's target views, sample 0). +trajectory_dtype: the npz's float dtype
-                       (default float16)"""
+                       (default float16)
+corrector_k (diffusion.corrector runs; null = 1): the corrector calls per sampler step (GSDiffusionModel.sample's; 0 = the denoiser
+alone), for onestep and the samples alike; an error for a run without a corrector."""
 import contextlib as ctl
 import csv
 import json
@@ -288,6 +290,7 @@ class TrajectoryRecorder:
 
 def load_checkpoint(module, path):
   ckpt = torch.load(path, map_location="cpu", weights_only=False)
+  train_gs.check_corrector_state(module.model, ckpt["state_dict"], path)   # (a clear message before the generic mismatch below)
   missing, unexpected = module.load_state_dict(ckpt["state_dict"], strict=False)
   if missing or unexpected:
     raise SystemExit(f"{path}: state_dict mismatch: missing {missing[:5]}, unexpected {unexpected[:5]}")
@@ -411,6 +414,8 @@ def main(cfg):
       raise SystemExit(f"visible_steps {vs}: must be >= 1 and <= every sampler step count ({sorted({int(st) for _, st in outs})})")
   traj_dtype = np.dtype(str(cfg.get("trajectory_dtype", "float16")))
   traj_rows = {s: [] for s in outs}
+  corr_k = corrector_k(cfg, model)
+  ck = {} if corr_k is None else {"corrector_k": corr_k}   # (no corrector: the sampler calls exactly as before)
 
   rows, view_rows = {s: [] for s in outs}, {s: [] for s in outs}
   for ckpt_path in cfg.checkpoints:
@@ -455,8 +460,8 @@ def main(cfg):
               fit_g = model.decode(model.normalize(batch["x0_raw"].to(device).float()), floor)
               once["fit"] = M(render(model, batch, fit_g, views, device))
             if "onestep" not in skip:
-              once["onestep"] = M(render(model, batch, model.sample(image, hit, seeds=seeds[:1], steps=1, project=project, floor=floor),
-                                         views, device))
+              once["onestep"] = M(render(model, batch, model.sample(image, hit, seeds=seeds[:1], steps=1, project=project, floor=floor,
+                                                                    **ck), views, device))
             key = {"checkpoint": ckpt_path, "weights": weights, "set": set_name, "volume": i,
                    "mesh": int(item["mesh_index"]), "source_view": int(item["source_view"])}
             if kid_on:   # the GT's features (the same in every run: cached per render file and view)
@@ -488,14 +493,14 @@ def main(cfg):
                                  **({"hidden_shift_grid": cfg.hidden_shift_grid} if cfg.get("hidden_shift_grid") else {}),
                                  **({"visible_steps": int(cfg.visible_steps)} if cfg.get("visible_steps") is not None else {}),
                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}),
-                                 **({"trajectory": rec} if rec is not None else {}))
+                                 **({"trajectory": rec} if rec is not None else {}), **ck)
                 if rec is not None:
                   tdir = os.path.join(outs[out_key], "trajectory")
                   rec.save(os.path.join(tdir, f"{set_name}_{i}.npz"), traj_dtype,
                            {**key, "target_views": [int(v) for v in item["target_views"]], "seeds": [int(v) for v in seeds],
                             "steps": int(steps), "hidden_shift": cfg.get("hidden_shift"),
                             "hidden_shift_grid": cfg.get("hidden_shift_grid") or "visible",
-                            "visible_steps": cfg.get("visible_steps"),
+                            "visible_steps": cfg.get("visible_steps"), "corrector_k": corr_k,
                             "t_min": float(cfg.get("sampler_t_min", 0.0)), "samples": K, "dtype": str(traj_dtype),
                             "x0_hat_index": "x0_hat[k] is the model's prediction from x_t[k] at t[k], k = 0 .. steps - 1; "
                                             "x_t[0] = the pure noise, x_t[steps] = the output"})
@@ -524,7 +529,7 @@ def main(cfg):
               if lock is not None:   # plain_swap: the plain sample (no lock, same noise) with the locked layers swapped to the ground truth
                 gp = model.sample(image.expand(K, *image.shape[1:]), hit.expand(K, *hit.shape[1:]), seeds=seeds, steps=steps,
                                   project=project, floor=floor, inject=inject, t_min=float(cfg.get("sampler_t_min", 0.0)),
-                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}))
+                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}), **ck)
                 gt_g = model.decode(lock[0], floor)
                 gp = {name: v[:1].clone() for name, v in gp.items()}
                 for name in gp:
@@ -556,6 +561,22 @@ def main(cfg):
     if kid_on:
       write_kid(out_dir, kid_rows[out_key], {"feature": kid_features.FEATURE_TAG, "steps": out_key[1], "colour_schedule": out_key[0],
                                              "noise_seed": noise_seed, "kid": OmegaConf.to_container(kid)})
+
+
+def corrector_k(cfg, model):
+  """The samplers' corrector_k (GSDiffusionModel.sample): cfg.corrector_k, null = 1, for a diffusion.corrector run; None (the
+  sampler's own default, no corrector) otherwise -- setting it there is an error."""
+  k = cfg.get("corrector_k")
+  if not model.has_corrector:
+    if k is not None:
+      raise SystemExit(f"corrector_k={k}: the run has no corrector (diffusion.corrector)")
+    return None
+  if cfg.get("layer_stages"):
+    raise SystemExit("layer_stages: not with a diffusion.corrector run")
+  k = 1 if k is None else int(k)
+  if k < 0:
+    raise SystemExit(f"corrector_k must be >= 0, got {k}")
+  return k
 
 
 def write_kid(out_dir, rows, meta):

@@ -63,8 +63,9 @@ def fingerprint(sd):
   return {k: (v.double().sum(), v.double().square().sum(), v.flatten()[:8].clone()) for k, v in sd.items()}
 
 
-def record(token_drop):
-  m, init = build(token_drop)
+def record(token_drop, **diffusion):
+  """diffusion: more config keys (the test's corrector off: none, or {"corrector": {"enabled": False}})."""
+  m, init = build(token_drop, **diffusion)
   feats, hit, x0_raw, x_net, t = data()
   out = {"init": fingerprint(init)}
   with torch.no_grad():

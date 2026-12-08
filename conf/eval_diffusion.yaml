@@ -36,6 +36,8 @@ hidden_shift_grid: visible # with hidden_shift: which stream the steps are unifo
                           # (t_visible, t_hidden) path with the steps placed uniformly in t_hidden (the visible layer denoises first)
 visible_steps: null       # V: layer 0 (visible) linear from t = 1 to 0 over the first V steps, then locked (kept exactly, given at t = 0);
                           # layers 1.. linear over all the steps. Not with hidden_shift; V <= every steps value; null: lockstep
+corrector_k: null          # diffusion.corrector runs: corrector calls per sampler step (Correction Training's K; 0 = the denoiser alone),
+                          # onestep and the samples alike; null = 1. An error for a run without a corrector
 colour_schedule: null     # diffusion.colour_noise separate runs only: the sampler's colour schedule, e.g. 'colour_schedule={kind:first,f:0.25}'
                           # (colour 1 -> 0 linearly over the first fraction f of the steps; f: 1/N = finished after step 1, the
                           # one-step anchor) | '{kind:power,gamma:2}' (t_c = t_g ** gamma); null: power gamma 1 (t_c = t_g)

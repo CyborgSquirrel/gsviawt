@@ -461,6 +461,24 @@ diffusion:
     attn_pattern: joint          # the branch blocks' attention: joint (every block over all branches' tokens) | alt (joint branch
                                  # branch, repeated) | fact (joint branch patch, repeated) | a list of joint / branch / patch per block
                                  # (branch: own branch's tokens only; patch: a patch's K branch tokens only); non-joint: mid none only
+  # Correction Training (Ahn et al., arXiv 2610.14136; github.com/sunovivid/correction-training): a second head, the corrector C,
+  # of the same kind as the denoiser D (diffusion.dim / in_proj / attention / film / readout / mask_attn, the same per-layer t
+  # conditioning, image features (one backbone pass, shared), token packing and hit mask), num_blocks blocks of its own. Its token's
+  # values are D's x0 prediction (STOP-GRADIENT; the noise at the invalid slots, as D's input) instead of the noisy state, not x_t
+  # (the paper's proposal-only default); it predicts x0 directly. Training (K_train = 1): + lambda_corr (= 1) x the same masked x0
+  # loss on C(sg(x0_hat), t) (x0_weight applies to both), D keeps its own loss. photom (with diffusion.photom on): both (the
+  # rendering loss on D's prediction AND on C's) | corrector (on C's only: D gets the x0 loss alone). Logged: loss/x0 (D),
+  # loss/x0_corr[/<part>] (C), loss/photom (D), loss/photom_corr (C). Both heads are in the EMA. Sampling (Algorithm 2): at every
+  # step x0_hat = D(x_t, t), then K times x0_hat = C(x0_hat, t), then the Euler step (GSDiffusionModel.sample's corrector_k; the
+  # validations / panels / orbits use K = 1; eval_diffusion.py's corrector_k). residual: C's output is added to its input
+  # (zero-initialized: the identity at init) instead of replacing it. Not with split_branches / colour_noise separate / fixed_t.
+  # Off (or a config without the key): no parameter, everything bit for bit as before (a checkpoint without the corrector's
+  # weights does not load into a corrector model, nor the other way round)
+  corrector:
+    enabled: false
+    num_blocks: 4
+    photom: both
+    residual: false
   cond_dropout:
     p: 0.0                     # 0 = off: nothing is drawn, the random streams and the loss exactly as without dropout
     "null": zeros              # zeros (the features' mean after the z-score; no parameter) | learned (a learned feature_dim

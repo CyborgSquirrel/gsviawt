@@ -1486,6 +1486,24 @@ COLOUR_SCHEDULE_KINDS = ("first", "power", "lead")
 COLOUR_SCHEDULE_DEFAULT = {"kind": "power", "gamma": 1.0}   # t_c = t_g: colour and geometry together
 
 
+CORRECTOR_PHOTOMS = ("both", "corrector")
+CORRECTOR_DEFAULTS = dict(enabled=False, num_blocks=4, photom="both", residual=False)   # diffusion.corrector without the key: off
+
+
+def normalize_corrector(c):
+  """diffusion.corrector (None or missing keys: the defaults, off) -> {"enabled", "num_blocks", "photom", "residual"}."""
+  c = {**CORRECTOR_DEFAULTS, **dict(c or {})}
+  unknown = sorted(set(c) - set(CORRECTOR_DEFAULTS))
+  if unknown:
+    raise ValueError(f"diffusion.corrector: unknown keys {unknown}")
+  if c["photom"] not in CORRECTOR_PHOTOMS:
+    raise ValueError(f"diffusion.corrector.photom must be one of {CORRECTOR_PHOTOMS}, got {c['photom']!r}")
+  if int(c["num_blocks"]) < 1:
+    raise ValueError(f"diffusion.corrector.num_blocks must be >= 1, got {c['num_blocks']}")
+  return {"enabled": bool(c["enabled"]), "num_blocks": int(c["num_blocks"]), "photom": str(c["photom"]),
+          "residual": bool(c["residual"])}
+
+
 def normalize_colour_schedule(cs):
   """The sampler's colour schedule of a colour_noise separate model (None: COLOUR_SCHEDULE_DEFAULT) -> a plain dict:
     {kind: first, f}   colour goes 1 -> 0 linearly over the first fraction f in (0, 1] of the steps, t_c = max(0, 1 - s / f) at the
@@ -1596,6 +1614,24 @@ class GSDiffusionModel(nn.Module):
         attention=str(d.get("attention", "frame_ray_global")),   # (configs without the key: the frame/ray/global pattern)
         film=str(d.get("film", "frame")),   # (configs without the key: the FiLM at the frame positions only)
         colour_separate=self.colour_separate, mask_attn=mask_attn)
+    self.corrector_cfg = normalize_corrector(d.get("corrector"))   # (configs without the key: off, no parameter, bit for bit)
+    if self.corrector_cfg["enabled"]:
+      bad = [k for k, v in (("split_branches", self.split_branches), ("colour_noise separate", self.colour_separate),
+                            ("schedule.fixed_t", d.schedule.get("fixed_t") is not None)) if v]
+      if bad:
+        raise SystemExit(f"diffusion.corrector: not with {bad}")
+      # Correction training (Ahn et al., arXiv 2610.14136): a second head of the same kind (width, conditioning, packing), its own
+      # corrector.num_blocks blocks; its token's values are the denoiser's (detached) x0 prediction instead of the noisy state.
+      # Built last, on a forked CPU RNG: the denoiser's init and the random stream after the model are those without it.
+      with torch.random.fork_rng(devices=[]):
+        self.corrector = DiffusionHead(
+          int(cfg.model.feature_dim), self.num_layers, patch_size=self.patch_size, dim=d.get("dim"),
+          num_blocks=self.corrector_cfg["num_blocks"], img_token_scale=float(d.img_token_scale),
+          checkpoint_activations=bool(d.get("checkpoint_activations", False)),
+          layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
+          readout=str(d.get("readout", "linear")), in_proj=str(d.get("in_proj", "shared")),
+          in_proj_image_dim=d.get("in_proj_image_dim"), attention=str(d.get("attention", "frame_ray_global")),
+          film=str(d.get("film", "frame")), colour_separate=False, mask_attn=mask_attn)
     mean, std, lo, hi = stats
     self.register_buffer("x0_mean", mean.clone().float())
     self.register_buffer("x0_std", std.clone().float())
@@ -1636,15 +1672,31 @@ class GSDiffusionModel(nn.Module):
       return None
     return PackIndex(token_keep(hit, self.patch_size, self.token_drop))
 
-  def _head(self, feats, x_net, t, pack, uncond=None, hit=None):
-    """self.head, with the pack only when there is one (token_drop none: the head's call exactly as before), the null-condition
-    mask uncond (B,) only when there is one, and the hit mask (B, L, H, W) only with diffusion.mask_attn on."""
+  def _head(self, feats, x_net, t, pack, uncond=None, hit=None, head=None):
+    """self.head (or `head`: the corrector), with the pack only when there is one (token_drop none: the head's call exactly as
+    before), the null-condition mask uncond (B,) only when there is one, and the hit mask (B, L, H, W) only with diffusion.mask_attn
+    on."""
+    head = self.head if head is None else head
     kw = {"hit": hit} if self.mask_attn != "none" else {}
     if uncond is not None:
-      return self.head(feats, x_net, t, pack, uncond=uncond, **kw)
+      return head(feats, x_net, t, pack, uncond=uncond, **kw)
     if kw:
-      return self.head(feats, x_net, t, pack, **kw)
-    return self.head(feats, x_net, t) if pack is None else self.head(feats, x_net, t, pack)
+      return head(feats, x_net, t, pack, **kw)
+    return head(feats, x_net, t) if pack is None else head(feats, x_net, t, pack)
+
+  @property
+  def has_corrector(self):
+    """diffusion.corrector is on: the model has the corrector head (`corrector`)."""
+    return "corrector" in self._modules
+
+  def _correct(self, feats, x0_prev, eps, a, t, pack, uncond=None, hit=None):
+    """One corrector call (diffusion.corrector): C(sg(x0_prev), t) -> the corrected x0 prediction (B, L, C, H, W, normalized). Its
+    input is x0_prev (detached: no gradient into what produced it) at the valid slots and the noise eps at the invalid ones -- the
+    slots' handling of the denoiser's input; the same timesteps t, packing, condition and hit mask as the denoiser's call.
+    corrector.residual: x0_prev + the head's output (zero-initialized: the identity at init) instead of the output itself."""
+    x0_prev = x0_prev.detach().to(eps.dtype)
+    out = self._head(feats, a * x0_prev + (1 - a) * eps, t, pack, uncond, hit=hit, head=self.corrector)
+    return x0_prev + out if self.corrector_cfg["residual"] else out
 
   @staticmethod
   def _uncond(condition, b, device):
@@ -1743,7 +1795,8 @@ class GSDiffusionModel(nn.Module):
       return x_net
     return (1 - a).expand_as(x_net).to(x_net.dtype)
 
-  def training_loss(self, image, hit, x0_raw, seeds=None, return_pred=False, t=None, condition=None, x0_input_raw=None):
+  def training_loss(self, image, hit, x0_raw, seeds=None, return_pred=False, t=None, condition=None, x0_input_raw=None,
+                    corrector=False):
     """The masked x0 loss. Returns (loss, parts, counts): parts = per-field and per-t-bucket detached means, counts the number of valid
     slots each is a mean over (a bucket can be empty: it is not a mean then, and must not be logged). seeds: per-volume seeds
     for the timesteps and the noise (validation); None: the global random stream. return_pred: also the prediction x0_hat
@@ -1756,7 +1809,14 @@ class GSDiffusionModel(nn.Module):
     dropout was drawn, parts also holds "cond_drop" (the (B,) bool mask; not a mean: the caller pops it) and the x0 loss over
     the conditioned / dropped samples' valid slots as "cond_kept" / "cond_dropped" (counts: their slots).
     x0_input_raw: the grid the noised input is built from, when it differs from the target x0_raw (augment.slot_shuffle_target
-    canonical: the slot-shuffled grid, same validity mask); None: x0_raw itself."""
+    canonical: the slot-shuffled grid, same validity mask); None: x0_raw itself.
+    corrector (diffusion.corrector models only): also the corrector's loss, appended to the return value as a dict {"loss" (with its
+    graph: into the corrector, and the image features, only), "parts", "counts" (as the denoiser's: per field and t bucket),
+    "x0_hat" (C's prediction, normalized, with its graph)}: C(sg(x0_hat), t) against the same x0 on the same valid slots, with the
+    denoiser's timesteps, noise (at the invalid slots), packing and condition (Correction Training, K_train = 1). False: the call,
+    and its random streams, as without a corrector."""
+    if corrector and not self.has_corrector:
+      raise ValueError("training_loss(corrector=True): the model has no corrector (diffusion.corrector.enabled)")
     feats = self._feats(image)
     x0 = self.normalize(x0_raw)
     x0_in = x0 if x0_input_raw is None else self.normalize(x0_input_raw)
@@ -1813,18 +1873,32 @@ class GSDiffusionModel(nn.Module):
           m = a * sel[:, None, None, None, None].to(a.dtype)
           counts[name] = m.sum()
           parts[name] = ((err * m).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
-      for name, sl in X0_SLICES.items():
-        dim = sl.stop - sl.start
-        parts[name] = ((err[:, :, sl] * a).sum() / (valid * dim)).detach()
-        counts[name] = valid
-      for lo, hi in ((0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.01)):
-        in_bucket = a * ((t5 >= lo) & (t5 < hi)).to(a.dtype)
-        name = f"t{lo:g}-{min(hi, 1):g}"
-        counts[name] = in_bucket.sum()
-        parts[name] = ((err * in_bucket).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
+      self._x0_parts(err, a, valid, t5, parts, counts)
+    extra = ()
+    if corrector:
+      x0_c = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit)
+      err_c = (x0_c.float() - x0).square()
+      corr = {"loss": (err_c * a).sum() / (valid * CHANNELS), "parts": {}, "counts": {}, "x0_hat": x0_c}
+      with torch.no_grad():
+        self._x0_parts(err_c, a, valid, t5, corr["parts"], corr["counts"])
+      extra = (corr,)
     if return_pred:
-      return loss, parts, counts, x0_hat, t
-    return loss, parts, counts
+      return (loss, parts, counts, x0_hat, t) + extra
+    return (loss, parts, counts) + extra
+
+  @staticmethod
+  def _x0_parts(err, a, valid, t5, parts, counts):
+    """training_loss's per-field and per-t-bucket means of the squared error err (B, L, C, H, W) over the valid slots a, into
+    parts / counts."""
+    for name, sl in X0_SLICES.items():
+      dim = sl.stop - sl.start
+      parts[name] = ((err[:, :, sl] * a).sum() / (valid * dim)).detach()
+      counts[name] = valid
+    for lo, hi in ((0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.01)):
+      in_bucket = a * ((t5 >= lo) & (t5 < hi)).to(a.dtype)
+      name = f"t{lo:g}-{min(hi, 1):g}"
+      counts[name] = in_bucket.sum()
+      parts[name] = ((err * in_bucket).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
 
   @torch.no_grad()
   def xt_probe(self, image, hit, x0_raw, seeds, ts, gain_delta=0.01):
@@ -1883,7 +1957,7 @@ class GSDiffusionModel(nn.Module):
   @torch.no_grad()
   def sample(self, image, hit, seeds=None, steps=None, project=None, floor=None, guidance=None, inject=None, t_min=0.0,
              lock=None, colour_schedule=None, hidden_shift=None, trajectory=None, hidden_shift_grid="visible",
-             visible_steps=None):
+             visible_steps=None, corrector_k=None):
     """20 Euler steps of the flow from pure noise -> the Gaussian dict. The noise of volume i is a function of seeds[i] (default:
     eval_seed + i): reproducible. Invalid slots stay at the noise. project: applied to every step's x0 prediction before it is used
     (e.g. format_projection; the last step's x0 prediction is the output).
@@ -1919,7 +1993,20 @@ class GSDiffusionModel(nn.Module):
     trajectory(step=k, t=t_k, x=x_k, x0_hat=x0_hat_k) at every step k = 0 .. steps - 1 with the state the model is given (normalized,
     (B, L, C, H, W), after inject / lock; k = 0: the pure noise), its per-layer schedule t (L,) (locked layers: the model is given 0)
     and the model's x0 prediction from it (after project), then once more with k = steps, the final state (the output's normalized
-    x0) and x0_hat=None. The tensors are the sampler's own (not to be modified in place: copy them)."""
+    x0) and x0_hat=None. The tensors are the sampler's own (not to be modified in place: copy them).
+    corrector_k (K; diffusion.corrector models; None: 1 for a corrector model, 0 otherwise): Correction Training's sampler
+    (Algorithm 2 of arXiv 2610.14136): at EVERY step the denoiser's prediction x0_hat = D(x_t, t) is replaced K times by the
+    corrector's, x0_hat = C(x0_hat, t) (the state x_t, the per-layer t -- hidden_shift / visible_steps / lock's zeros -- and the
+    noise at the invalid slots unchanged between the calls), then project and the usual Euler step use it (the trajectory hook's
+    x0_hat is the corrected one; inject onestep takes the corrected one-step prediction). K = 0: the denoiser alone, exactly. Not
+    with classifier-free guidance (scale != 1)."""
+    if corrector_k is None:
+      corrector_k = 1 if self.has_corrector else 0
+    if int(corrector_k) != corrector_k or corrector_k < 0:
+      raise ValueError(f"corrector_k must be an integer >= 0, got {corrector_k!r}")
+    corrector_k = int(corrector_k)
+    if corrector_k > 0 and not self.has_corrector:
+      raise ValueError(f"corrector_k={corrector_k}: the model has no corrector (diffusion.corrector.enabled)")
     if trajectory is not None and self.colour_separate:
       raise ValueError("trajectory: not with a colour_noise separate model")
     if hidden_shift_grid not in ("visible", "hidden"):
@@ -1944,6 +2031,8 @@ class GSDiffusionModel(nn.Module):
     else:
       guidance = normalize_guidance(guidance)
       warn_guidance_without_dropout(guidance, self.cond_dropout_p)
+    if corrector_k > 0 and guidance["scale"] != 1.0:
+      raise ValueError("corrector_k > 0: not with classifier-free guidance (guidance scale != 1)")
     steps = steps or self.steps
     feats = self._feats(image)
     b, l = hit.shape[:2]
@@ -1990,6 +2079,8 @@ class GSDiffusionModel(nn.Module):
         x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit)
       else:
         x0_hat = self._head(feats, x_net, t_l, pack, hit=hit).float()
+      for _ in range(corrector_k):   # Correction Training: K corrector calls on the raw prediction, x_t and t fixed
+        x0_hat = self._correct(feats, x0_hat, eps, a, t_l, pack, hit=hit).float()
       if project is not None:
         x0_hat = project(x0_hat)
       if inject is not None and inj_x0 is None:   # "onestep": the first (t = 1) prediction is the injected x0 from now on
@@ -2074,7 +2165,9 @@ class GSDiffusionModel(nn.Module):
     """Layer-staged sampling: stages = groups of depth layers (e.g. [[0], [1, 2, 3, 4, 5]]), denoised one group after the other, each
     over `steps` Euler steps. While a group is denoised, the earlier groups are held at their finished (normalized) state and given at
     t = 0, the later groups stay at the sampler's pure noise and are given at t = 1. Same noise (seeds) as sample(). Returns the
-    Gaussian dict of the final state."""
+    Gaussian dict of the final state. Not for a diffusion.corrector model (no corrector_k here)."""
+    if self.has_corrector:
+      raise ValueError("sample_staged: not implemented for a diffusion.corrector model")
     b, l = hit.shape[:2]
     steps = steps or self.steps
     feats = self._feats(image)
