@@ -1487,21 +1487,48 @@ COLOUR_SCHEDULE_DEFAULT = {"kind": "power", "gamma": 1.0}   # t_c = t_g: colour 
 
 
 CORRECTOR_PHOTOMS = ("both", "corrector")
-CORRECTOR_DEFAULTS = dict(enabled=False, num_blocks=4, photom="both", residual=False)   # diffusion.corrector without the key: off
+CORRECTOR_DEFAULTS = dict(enabled=False, num_blocks=4, photom="both", residual=False,   # diffusion.corrector without the key: off
+                          split=None)
+CORRECTOR_SPLIT_KEYS = ("in_blocks", "mid_blocks", "out_blocks")   # diffusion.corrector.split (split_branches models): C's layout
 
 
 def normalize_corrector(c):
-  """diffusion.corrector (None or missing keys: the defaults, off) -> {"enabled", "num_blocks", "photom", "residual"}."""
+  """diffusion.corrector (None or missing keys: the defaults, off) -> {"enabled", "num_blocks", "photom", "residual", "split"}.
+  split: None (a split_branches model's corrector mirrors the denoiser's layout) or {"in_blocks", "mid_blocks", "out_blocks"}
+  (each None = the denoiser's)."""
   c = {**CORRECTOR_DEFAULTS, **dict(c or {})}
   unknown = sorted(set(c) - set(CORRECTOR_DEFAULTS))
   if unknown:
     raise ValueError(f"diffusion.corrector: unknown keys {unknown}")
+  split = None
+  if c["split"] is not None:
+    split = dict(c["split"])
+    bad = sorted(set(split) - set(CORRECTOR_SPLIT_KEYS))
+    if bad:
+      raise ValueError(f"diffusion.corrector.split: unknown keys {bad} (known: {CORRECTOR_SPLIT_KEYS})")
+    split = {k: None if split.get(k) is None else int(split[k]) for k in CORRECTOR_SPLIT_KEYS}
+    if any(v is not None and v < 0 for v in split.values()) or (split["mid_blocks"] is not None and split["mid_blocks"] < 1):
+      raise ValueError(f"diffusion.corrector.split: needs in_blocks, out_blocks >= 0 and mid_blocks >= 1, got {split}")
   if c["photom"] not in CORRECTOR_PHOTOMS:
     raise ValueError(f"diffusion.corrector.photom must be one of {CORRECTOR_PHOTOMS}, got {c['photom']!r}")
   if int(c["num_blocks"]) < 1:
     raise ValueError(f"diffusion.corrector.num_blocks must be >= 1, got {c['num_blocks']}")
   return {"enabled": bool(c["enabled"]), "num_blocks": int(c["num_blocks"]), "photom": str(c["photom"]),
-          "residual": bool(c["residual"])}
+          "residual": bool(c["residual"]), "split": split}
+
+
+def corrector_split_layout(split, layout):
+  """A split_branches model's corrector (SplitBranchHead) keyword arguments for its layout: split = the denoiser's normalized
+  diffusion.split_branches, layout = diffusion.corrector.split (None: the denoiser's layout; a key None: the denoiser's value).
+  mid none: only the mirrored layout (num_blocks, attn_pattern: the denoiser's); shared | merged: in_blocks / mid_blocks /
+  out_blocks of layout, mid / mid_dim the denoiser's, every branch block joint."""
+  if split["mid"] == "none":
+    if layout is not None:
+      raise SystemExit("diffusion.corrector.split: only with split_branches.mid shared | merged (mid none: the corrector mirrors "
+                       "the denoiser's num_blocks / attn_pattern, corrector.split null)")
+    return {"num_blocks": split["num_blocks"], "attn_pattern": split["attn_pattern"]}
+  out = {k: split[k] if layout is None or layout[k] is None else layout[k] for k in CORRECTOR_SPLIT_KEYS}
+  return {"mid": split["mid"], "mid_dim": split["mid_dim"], **out}
 
 
 def normalize_colour_schedule(cs):
@@ -1616,22 +1643,34 @@ class GSDiffusionModel(nn.Module):
         colour_separate=self.colour_separate, mask_attn=mask_attn)
     self.corrector_cfg = normalize_corrector(d.get("corrector"))   # (configs without the key: off, no parameter, bit for bit)
     if self.corrector_cfg["enabled"]:
-      bad = [k for k, v in (("split_branches", self.split_branches), ("colour_noise separate", self.colour_separate),
+      bad = [k for k, v in (("colour_noise separate", self.colour_separate),
                             ("schedule.fixed_t", d.schedule.get("fixed_t") is not None)) if v]
       if bad:
         raise SystemExit(f"diffusion.corrector: not with {bad}")
+      if self.corrector_cfg["split"] is not None and not self.split_branches:
+        raise SystemExit("diffusion.corrector.split: only with diffusion.split_branches (the single trunk's corrector: "
+                         "corrector.num_blocks)")
       # Correction training (Ahn et al., arXiv 2610.14136): a second head of the same kind (width, conditioning, packing), its own
       # corrector.num_blocks blocks; its token's values are the denoiser's (detached) x0 prediction instead of the noisy state.
       # Built last, on a forked CPU RNG: the denoiser's init and the random stream after the model are those without it.
-      with torch.random.fork_rng(devices=[]):
-        self.corrector = DiffusionHead(
-          int(cfg.model.feature_dim), self.num_layers, patch_size=self.patch_size, dim=d.get("dim"),
-          num_blocks=self.corrector_cfg["num_blocks"], img_token_scale=float(d.img_token_scale),
-          checkpoint_activations=bool(d.get("checkpoint_activations", False)),
-          layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
-          readout=str(d.get("readout", "linear")), in_proj=str(d.get("in_proj", "shared")),
-          in_proj_image_dim=d.get("in_proj_image_dim"), attention=str(d.get("attention", "frame_ray_global")),
-          film=str(d.get("film", "frame")), colour_separate=False, mask_attn=mask_attn)
+      if self.split_branches:   # the same SplitBranchHead (widths, mid kind, mid_dim, attention), the layout of corrector.split
+        with torch.random.fork_rng(devices=[]):
+          self.corrector = SplitBranchHead(
+            int(cfg.model.feature_dim), self.num_layers, patch_size=self.patch_size, dim=split["dim"],
+            image_dim=split["image_dim"], img_token_scale=float(d.img_token_scale),
+            checkpoint_activations=bool(d.get("checkpoint_activations", False)),
+            layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
+            **corrector_split_layout(split, self.corrector_cfg["split"]))
+      else:
+        with torch.random.fork_rng(devices=[]):
+          self.corrector = DiffusionHead(
+            int(cfg.model.feature_dim), self.num_layers, patch_size=self.patch_size, dim=d.get("dim"),
+            num_blocks=self.corrector_cfg["num_blocks"], img_token_scale=float(d.img_token_scale),
+            checkpoint_activations=bool(d.get("checkpoint_activations", False)),
+            layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
+            readout=str(d.get("readout", "linear")), in_proj=str(d.get("in_proj", "shared")),
+            in_proj_image_dim=d.get("in_proj_image_dim"), attention=str(d.get("attention", "frame_ray_global")),
+            film=str(d.get("film", "frame")), colour_separate=False, mask_attn=mask_attn)
     mean, std, lo, hi = stats
     self.register_buffer("x0_mean", mean.clone().float())
     self.register_buffer("x0_std", std.clone().float())
@@ -1689,13 +1728,21 @@ class GSDiffusionModel(nn.Module):
     """diffusion.corrector is on: the model has the corrector head (`corrector`)."""
     return "corrector" in self._modules
 
-  def _correct(self, feats, x0_prev, eps, a, t, pack, uncond=None, hit=None):
+  def _correct(self, feats, x0_prev, eps, a, t, pack, uncond=None, hit=None, branches=False):
     """One corrector call (diffusion.corrector): C(sg(x0_prev), t) -> the corrected x0 prediction (B, L, C, H, W, normalized). Its
     input is x0_prev (detached: no gradient into what produced it) at the valid slots and the noise eps at the invalid ones -- the
     slots' handling of the denoiser's input; the same timesteps t, packing, condition and hit mask as the denoiser's call.
-    corrector.residual: x0_prev + the head's output (zero-initialized: the identity at init) instead of the output itself."""
+    corrector.residual: x0_prev + the head's output (zero-initialized: the identity at init) instead of the output itself.
+    branches (split_branches models; training_loss): (the merged prediction, the branch outputs (B, L, 16, H, W) in SPLIT_INDEX's
+    channel order; residual: x0_prev's channels added to each branch's, so the merged = the mean of the branches' as without)."""
     x0_prev = x0_prev.detach().to(eps.dtype)
-    out = self._head(feats, a * x0_prev + (1 - a) * eps, t, pack, uncond, hit=hit, head=self.corrector)
+    x_in = a * x0_prev + (1 - a) * eps
+    if branches:
+      out, out_br = self.corrector(feats, x_in, t, pack, uncond=uncond, branches=True)
+      if self.corrector_cfg["residual"]:
+        return x0_prev + out, x0_prev[:, :, list(SPLIT_INDEX)] + out_br
+      return out, out_br
+    out = self._head(feats, x_in, t, pack, uncond, hit=hit, head=self.corrector)
     return x0_prev + out if self.corrector_cfg["residual"] else out
 
   @staticmethod
@@ -1813,8 +1860,10 @@ class GSDiffusionModel(nn.Module):
     corrector (diffusion.corrector models only): also the corrector's loss, appended to the return value as a dict {"loss" (with its
     graph: into the corrector, and the image features, only), "parts", "counts" (as the denoiser's: per field and t bucket),
     "x0_hat" (C's prediction, normalized, with its graph)}: C(sg(x0_hat), t) against the same x0 on the same valid slots, with the
-    denoiser's timesteps, noise (at the invalid slots), packing and condition (Correction Training, K_train = 1). False: the call,
-    and its random streams, as without a corrector."""
+    denoiser's timesteps, noise (at the invalid slots), packing and condition (Correction Training, K_train = 1). split_branches:
+    C's loss has D's form (the branch outputs' 16 channels, each opacity on its own), its parts D's too ("merged", "opacity_<branch>"
+    and the merged prediction's per field / t bucket), "x0_hat" the merged prediction. False: the call, and its random streams, as
+    without a corrector."""
     if corrector and not self.has_corrector:
       raise ValueError("training_loss(corrector=True): the model has no corrector (diffusion.corrector.enabled)")
     feats = self._feats(image)
@@ -1860,13 +1909,7 @@ class GSDiffusionModel(nn.Module):
     with torch.no_grad():
       parts, counts = {}, {}
       if self.split_branches:   # the merged prediction's x0 loss (what a single trunk's loss/x0 is) and each branch's opacity
-        parts["merged"] = ((err * a).sum() / (valid * CHANNELS)).detach()
-        counts["merged"] = valid
-        for j, c in enumerate(SPLIT_INDEX):
-          if c == X0_SLICES["opacity"].start:
-            name = f"opacity_{SPLIT_BRANCHES[j // SPLIT_BRANCH_CHANNELS][0]}"
-            parts[name] = ((err_br[:, :, j] * a[:, :, 0]).sum() / valid).detach()
-            counts[name] = valid
+        self._split_parts(err, err_br, a, valid, parts, counts)
       if drop is not None:
         parts["cond_drop"] = drop
         for name, sel in (("cond_kept", ~drop), ("cond_dropped", drop)):
@@ -1876,15 +1919,35 @@ class GSDiffusionModel(nn.Module):
       self._x0_parts(err, a, valid, t5, parts, counts)
     extra = ()
     if corrector:
-      x0_c = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit)
-      err_c = (x0_c.float() - x0).square()
-      corr = {"loss": (err_c * a).sum() / (valid * CHANNELS), "parts": {}, "counts": {}, "x0_hat": x0_c}
+      if self.split_branches:   # C's loss of D's form: every branch on its own channels, the mean over the 16 predicted channels
+        x0_c, x0_c_br = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit, branches=True)
+        err_c_br = (x0_c_br.float() - x0[:, :, list(SPLIT_INDEX)]).square()
+        err_c = (x0_c.float() - x0).square()
+        corr = {"loss": (err_c_br * a).sum() / (valid * len(SPLIT_INDEX)), "parts": {}, "counts": {}, "x0_hat": x0_c}
+        with torch.no_grad():
+          self._split_parts(err_c, err_c_br, a, valid, corr["parts"], corr["counts"])
+      else:
+        x0_c = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit)
+        err_c = (x0_c.float() - x0).square()
+        corr = {"loss": (err_c * a).sum() / (valid * CHANNELS), "parts": {}, "counts": {}, "x0_hat": x0_c}
       with torch.no_grad():
         self._x0_parts(err_c, a, valid, t5, corr["parts"], corr["counts"])
       extra = (corr,)
     if return_pred:
       return (loss, parts, counts, x0_hat, t) + extra
     return (loss, parts, counts) + extra
+
+  @staticmethod
+  def _split_parts(err, err_br, a, valid, parts, counts):
+    """training_loss's split_branches parts: the merged prediction's x0 loss ("merged", from err (B, L, C, H, W)) and each branch's
+    own opacity's ("opacity_<branch>", from the branch errors err_br (B, L, 16, H, W)), over the valid slots a, into parts / counts."""
+    parts["merged"] = ((err * a).sum() / (valid * CHANNELS)).detach()
+    counts["merged"] = valid
+    for j, c in enumerate(SPLIT_INDEX):
+      if c == X0_SLICES["opacity"].start:
+        name = f"opacity_{SPLIT_BRANCHES[j // SPLIT_BRANCH_CHANNELS][0]}"
+        parts[name] = ((err_br[:, :, j] * a[:, :, 0]).sum() / valid).detach()
+        counts[name] = valid
 
   @staticmethod
   def _x0_parts(err, a, valid, t5, parts, counts):

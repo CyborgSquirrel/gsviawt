@@ -54,7 +54,7 @@ def assert_same(a, b, tol=None, path=""):
 
 
 def test_normalize_corrector():
-  assert gd.normalize_corrector(None) == {"enabled": False, "num_blocks": 4, "photom": "both", "residual": False}
+  assert gd.normalize_corrector(None) == {"enabled": False, "num_blocks": 4, "photom": "both", "residual": False, "split": None}
   assert gd.normalize_corrector({"enabled": True, "photom": "corrector"})["photom"] == "corrector"
   for bad in ({"photom": "denoiser"}, {"num_blocks": 0}, {"input_xt": True}):
     with pytest.raises(ValueError):
@@ -77,8 +77,8 @@ def test_off_is_28dd842_bit_for_bit(token_drop, extra):
 
 
 def test_unsupported_combinations():
-  for extra in ({"split_branches": {"enabled": True, "dim": 64, "num_blocks": 1, "image_dim": 16}},
-                {"colour_noise": {"mode": "separate"}}):
+  # (split_branches: supported since corrector-split, tests/test_corrector_split.py)
+  for extra in ({"colour_noise": {"mode": "separate"}},):
     with pytest.raises(SystemExit, match="corrector"):
       golden.build("none", corrector=CORR, **extra)
 

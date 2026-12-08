@@ -471,14 +471,20 @@ diffusion:
   # loss/x0_corr[/<part>] (C), loss/photom (D), loss/photom_corr (C). Both heads are in the EMA. Sampling (Algorithm 2): at every
   # step x0_hat = D(x_t, t), then K times x0_hat = C(x0_hat, t), then the Euler step (GSDiffusionModel.sample's corrector_k; the
   # validations / panels / orbits use K = 1; eval_diffusion.py's corrector_k). residual: C's output is added to its input
-  # (zero-initialized: the identity at init) instead of replacing it. Not with split_branches / colour_noise separate / fixed_t.
+  # (zero-initialized: the identity at init) instead of replacing it. Not with colour_noise separate / fixed_t.
+  # split_branches models (the hybrid head): C is a second SplitBranchHead of D's kind (split_branches.dim / image_dim / mid /
+  # mid_dim, joint attention, the same per-layer t incl. schedule.phase 3's hidden-synced t), the layout of corrector.split (null:
+  # D's; num_blocks is not read); its loss has D's split form (16 branch channels, each opacity on its own; loss/x0_corr/merged
+  # and /opacity_<branch> logged like D's). mid none: only corrector.split null (C mirrors D's num_blocks / attn_pattern).
   # Off (or a config without the key): no parameter, everything bit for bit as before (a checkpoint without the corrector's
   # weights does not load into a corrector model, nor the other way round)
   corrector:
     enabled: false
-    num_blocks: 4
+    num_blocks: 4                # the single trunk's corrector: its number of blocks (split_branches: corrector.split instead)
     photom: both
     residual: false
+    split: null                  # split_branches (mid shared | merged) only: {in_blocks, mid_blocks, out_blocks} of C (a key
+                                 # null or missing: D's); null: D's layout
   cond_dropout:
     p: 0.0                     # 0 = off: nothing is drawn, the random streams and the loss exactly as without dropout
     "null": zeros              # zeros (the features' mean after the z-score; no parameter) | learned (a learned feature_dim
