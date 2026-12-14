@@ -556,6 +556,7 @@ diffusion:
                                # arbitrary parameters of invisible Gaussians; the slot stays valid. null: off (as fitted)
     empty_form: footprint      # the empty Gaussian: footprint (as above) | floor (opacity logit at the clamp -7, every axis exactly at
                                # the scale floor: scale_floor_px of a pixel at its depth)
+                               # | floor_size (every axis at the scale floor as floor, the opacity as footprint: empty_opacity/2)
   # Dead fitted Gaussians (the anchored fitter has no opacity floor: ~13-15% of them freeze near opacity 1/255, invisible).
   # unoccupied: TRAINING treats the slots whose fitted opacity < `opacity` as slots without a depth-peel hit -- the network input
   # there is the noise (as at invalid slots), no x0 loss, the rendering loss renders the prediction without them (as pruned), and

@@ -171,3 +171,23 @@ def test_empty_form_floor():
   assert gd.encoding_tag({**enc, "empty_opacity": 0.01, "empty_form": "floor"}) == "sort_floor0.1px_empty0.01floor"
   with pytest.raises(ValueError, match="needs scale_floor_px"):
     gd.normalize_encoding({"empty_opacity": 0.01, "empty_form": "floor"})
+
+
+def test_empty_form_floor_size():
+  """empty_form floor_size: the floor form's size (every axis at the 0.1 px floor) with the footprint form's opacity (empty_opacity / 2)."""
+  grid, source, xyz_cam, hit = synthetic()
+  op = np.moveaxis(grid["gaussian_opacities"], 2, 0).copy()
+  op[1::2] = 0.002
+  grid["gaussian_opacities"] = np.moveaxis(op, 0, 2)
+  enc = dict(scale_order="sorted", scale_floor_px=0.1)
+  a = gd.encode_grid(grid, source, **enc, empty_opacity=0.01)
+  b = gd.encode_grid(grid, source, **enc, empty_opacity=0.01, empty_form="floor")
+  c = gd.encode_grid(grid, source, **enc, empty_opacity=0.01, empty_form="floor_size")
+  empty, keep = hit & (op < 0.01), hit & ~(op < 0.01)
+  np.testing.assert_array_equal(a[:, keep], c[:, keep])
+  np.testing.assert_array_equal(c[0, empty], a[0, empty])                       # opacity as footprint: logit(0.005)
+  np.testing.assert_allclose(c[0, empty], np.log(0.005 / 0.995), rtol=1e-6)
+  np.testing.assert_array_equal(c[1:, empty], b[1:, empty])                     # size (and the rest) as floor
+  assert gd.encoding_tag({**enc, "empty_opacity": 0.01, "empty_form": "floor_size"}) == "sort_floor0.1px_empty0.01floorsize"
+  with pytest.raises(ValueError, match="floor_size needs scale_floor_px"):
+    gd.normalize_encoding({"empty_opacity": 0.01, "empty_form": "floor_size"})
