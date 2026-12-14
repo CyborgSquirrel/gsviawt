@@ -107,6 +107,31 @@ def x0_encoding(cfg):
   return gs_diffusion.normalize_encoding(OmegaConf.to_container(enc) if enc is not None else None)
 
 
+def dead_slots(cfg):
+  """cfg.diffusion.dead_slots, completed with the defaults (a config without it: off)."""
+  d = OmegaConf.select(cfg, "diffusion.dead_slots", default=None)
+  return gs_diffusion.normalize_dead_slots(OmegaConf.to_container(d) if d is not None else None)
+
+
+def dead_kw(cfg, batch, device):
+  """GSDiffusionModel.training_loss's dead= of diffusion.dead_slots unoccupied ({} when off: the call exactly as before)."""
+  if gs_diffusion.dead_threshold(dead_slots(cfg)) is None:
+    return {}
+  if "dead" not in batch:
+    raise RuntimeError("diffusion.dead_slots unoccupied: the batch has no 'dead' mask (GridTargetDataset(dead_opacity=...))")
+  return {"dead": batch["dead"].to(device)}
+
+
+def prune_dead(cfg, batch, gauss):
+  """The decoded Gaussians with the dead slots' opacity 0 (diffusion.dead_slots unoccupied: the training's rendering loss renders
+  the prediction as pruned -- the pruning study: opacity < 0.01 removed at 0.00 dB held-out PSNR); off: gauss itself."""
+  if gs_diffusion.dead_threshold(dead_slots(cfg)) is None:
+    return gauss
+  kw = dead_kw(cfg, batch, gauss["opacity"].device)
+  live = (~kw["dead"])[:, :, None].to(gauss["opacity"].dtype)                       # (B, L, 1, H, W)
+  return {**gauss, "opacity": gauss["opacity"] * live}
+
+
 def diffusion_enabled(cfg):
   """cfg.diffusion.enabled; configs without the block (older ones) are not diffusion runs."""
   return bool(OmegaConf.select(cfg, "diffusion.enabled", default=False))
@@ -599,10 +624,12 @@ class GSDataModule(pl.LightningDataModule):
       name: WTFeatureDataset(features_h5, v, rows=r, **kwargs) for name, (v, r) in sets.items() if len(r)}
     if grid_index is not None:
       enc = x0_encoding(cfg)
+      dead = gs_diffusion.dead_threshold(dead_slots(cfg))   # diffusion.dead_slots unoccupied: the items' "dead" masks; None: off
       augment = cfg.diffusion.get("augment")
       self.train_ds = gs_diffusion.GridTargetDataset(
-        self.train_ds, grid_index, enc, augment=OmegaConf.to_container(augment) if augment is not None else None)
-      self.val_datasets = {n: gs_diffusion.GridTargetDataset(ds, grid_index, enc, seeded=True) for n, ds in self.val_datasets.items()}
+        self.train_ds, grid_index, enc, augment=OmegaConf.to_container(augment) if augment is not None else None, dead_opacity=dead)
+      self.val_datasets = {n: gs_diffusion.GridTargetDataset(ds, grid_index, enc, seeded=True, dead_opacity=dead)
+                           for n, ds in self.val_datasets.items()}
       for name, spec in (d.get("extra_val_sets") or {}).items():
         # data.extra_val_sets: validation sets from other render files (eval_diffusion's extra_sets, the same builder), seeded like
         # the sets above (paired across runs and validations); their x0 normalization is the run's (below)
@@ -610,7 +637,7 @@ class GSDataModule(pl.LightningDataModule):
           raise SystemExit(f"data.extra_val_sets.{name}: the run has a set of that name")
         if spec.get("grids_dir") is None:
           raise SystemExit(f"data.extra_val_sets.{name}: grids_dir is required (the validation losses need the fitted grids)")
-        ds = gs_diffusion.extra_dataset(name, spec, self.train_ds, enc, cfg.model.patch_size, cfg.output_dir)
+        ds = gs_diffusion.extra_dataset(name, spec, self.train_ds, enc, cfg.model.patch_size, cfg.output_dir, dead_opacity=dead)
         ds.seed_targets = True
         self.val_datasets[name] = ds
       for name, ds in self.val_datasets.items():
@@ -619,7 +646,7 @@ class GSDataModule(pl.LightningDataModule):
       # them, also under data.catalog_transform, so a run on a few volumes sees them normalized like a run on all; data.shards: the
       # whole corpus's, each grid's moments cached in its own shard's grids dir (moments are sums: the totals are exact)
       stats_ds = self.train_ds if stats_rows == train_rows else gs_diffusion.GridTargetDataset(
-        WTFeatureDataset(features_h5, train_pool, rows=stats_rows, **kwargs), grid_index, enc)
+        WTFeatureDataset(features_h5, train_pool, rows=stats_rows, **kwargs), grid_index, enc, dead_opacity=dead)
       # (moments_cache_dir: <grids dir>/.x0_moments for grid files -- for diffusion.grids_dir the same dir as always --, <the packed
       # file's dir>/.x0_moments/<its name>/ for a packed file's grids)
       self.diffusion_stats = gs_diffusion.compute_stats(stats_ds, grid_index, gs_diffusion.moments_cache_dir)
@@ -750,6 +777,7 @@ class GSLightningModule(pl.LightningModule):
     checkpoint["pixels_seen"] = self.pixels_seen
     if diffusion_enabled(self.cfg):
       checkpoint["x0_encoding"] = x0_encoding(self.cfg)   # the x0 statistics in state_dict are this encoding's
+      checkpoint["x0_dead_slots"] = dead_slots(self.cfg)   # ... and over these slots (diffusion.dead_slots)
     if self.ema is not None:
       checkpoint["ema"] = self.ema.state_dict()   # chained resumes must not restart the average from the raw weights
       for name, live in self.ema.stash.items():   # saved while the average is swapped in (an EMA validation): hold the live weights
@@ -771,7 +799,15 @@ class GSLightningModule(pl.LightningModule):
           f"the checkpoint was trained with diffusion.scale_encoding={saved}, this config has {now}: its x0 statistics and targets "
           f"would not match. Resume with the checkpoint's own encoding, e.g. diffusion.scale_encoding.scale_order="
           f"{saved['scale_order']} diffusion.scale_encoding.scale_floor_px={saved['scale_floor_px'] if saved['scale_floor_px'] is not None else 'null'}"
-          f" diffusion.scale_encoding.scale_floor_mode={saved['scale_floor_mode']} diffusion.scale_encoding.rot_form={saved['rot_form']}")
+          f" diffusion.scale_encoding.scale_floor_mode={saved['scale_floor_mode']} diffusion.scale_encoding.rot_form={saved['rot_form']}"
+          f" diffusion.scale_encoding.empty_opacity={saved['empty_opacity'] if saved['empty_opacity'] is not None else 'null'}"
+          f" diffusion.scale_encoding.empty_form={saved['empty_form']}")
+      saved_d = gs_diffusion.normalize_dead_slots(checkpoint.get("x0_dead_slots"))   # (checkpoints before it: off)
+      now_d = dead_slots(self.cfg)
+      if saved_d != now_d:
+        raise SystemExit(
+          f"the checkpoint was trained with diffusion.dead_slots={saved_d}, this config has {now_d}: its x0 statistics and loss "
+          f"masks would not match. Resume with diffusion.dead_slots.mode={saved_d['mode']} diffusion.dead_slots.opacity={saved_d['opacity']}")
       if "state_dict" in checkpoint:   # before the EMA (which only warns)
         check_corrector_state(self.model, checkpoint["state_dict"], "the checkpoint")
     if self.ema is not None and "ema" in checkpoint:
@@ -825,6 +861,7 @@ class GSLightningModule(pl.LightningModule):
     image, hit, seeds, _ = self.model.inputs(batch, self.device)
     x0_in = batch.get("x0_input_raw")   # augment.slot_shuffle_target canonical (training items only): the shuffled grid, noised
     corr = {"corrector": True} if getattr(self.model, "has_corrector", False) else {}
+    corr.update(dead_kw(self.cfg, batch, self.device))
     return self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds if seeded else None, return_pred=True,
                                     x0_input_raw=None if x0_in is None else x0_in.to(self.device), **corr)
 
@@ -852,7 +889,7 @@ class GSLightningModule(pl.LightningModule):
     tv = {"max": lambda: t.amax(dim=1), "mean": lambda: t.mean(dim=1), "layer0": lambda: t[:, 0]}[reduce]()   # (B,)
     keep = ((tv >= float(lo)) & (tv <= float(hi))).float()
     log(stage, f"{key}_frac", keep.mean(), batch["batch_size"])
-    gauss = self.model.decode(x0_hat, self.model.floor_context(batch, self.device))
+    gauss = prune_dead(self.cfg, batch, self.model.decode(x0_hat, self.model.floor_context(batch, self.device)))
     if cond_drop is None:
       return self._render_photom(stage, batch, gauss, keep, key, log)
     if keep.sum() == 0:
@@ -1053,8 +1090,8 @@ class GSLightningModule(pl.LightningModule):
     image, hit, seeds, floor = self.model.inputs(batch, self.device)
     L = hit.shape[1]
     x0_hat = self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds, return_pred=True,
-                                      t=tv[:, None].expand(B, L))[3]
-    per = self._photom_per_volume(batch, self.model.decode(x0_hat, floor))
+                                      t=tv[:, None].expand(B, L), **dead_kw(self.cfg, batch, self.device))[3]
+    per = self._photom_per_volume(batch, prune_dead(self.cfg, batch, self.model.decode(x0_hat, floor)))
     for v in sorted(set(tv.tolist())):
       self._log_photom(stage, per, (tv == v).float(), f"loss/photom_t{v:g}")
 

@@ -82,10 +82,12 @@ def sort_scale_axes(scale, quat):
   return permute_scale_axes(scale, quat, np.argsort(-scale, axis=1))
 
 
-ENCODING_DEFAULTS = dict(scale_order="keep", scale_floor_px=None, scale_floor_mode="max", rot_form="keep")   # what a config without the key means
+ENCODING_DEFAULTS = dict(scale_order="keep", scale_floor_px=None, scale_floor_mode="max", rot_form="keep",
+                         empty_opacity=None, empty_form="footprint")   # what a config without the key means
 SCALE_ORDERS = ("keep", "sorted", "random")
 ROT_FORMS = ("keep", "canonical", "random")
 SCALE_FLOOR_MODES = ("max", "add")
+EMPTY_FORMS = ("footprint", "floor")
 FLOOR_ADD_EPS = 0.1   # scale_floor_mode add: an axis at (or under) the floor is stored as this fraction of the floor above it
 
 
@@ -107,6 +109,12 @@ def normalize_encoding(encoding):
     raise ValueError(f"rot_form must be one of {ROT_FORMS}, got {e['rot_form']!r}")
   if e["scale_floor_mode"] not in SCALE_FLOOR_MODES:
     raise ValueError(f"scale_floor_mode must be one of {SCALE_FLOOR_MODES}, got {e['scale_floor_mode']!r}")
+  if e["empty_opacity"] is not None and not 0 < float(e["empty_opacity"]) < 1:
+    raise ValueError(f"empty_opacity must be in (0, 1) or null, got {e['empty_opacity']!r}")
+  if e["empty_form"] not in EMPTY_FORMS:
+    raise ValueError(f"empty_form must be one of {EMPTY_FORMS}, got {e['empty_form']!r}")
+  if e["empty_opacity"] is not None and e["empty_form"] == "floor" and e["scale_floor_px"] is None:
+    raise ValueError("empty_form floor needs scale_floor_px")
   return e
 
 
@@ -123,7 +131,7 @@ def set_rot_form(q, rot_form, rng=None):
 
 
 def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="keep", rng=None, scale_sort=None,
-                scale_floor_mode="max"):
+                scale_floor_mode="max", empty_opacity=None, empty_form="footprint"):
   """The grid's Gaussians as raw (un-normalized) x0 channels, (CHANNELS, L, H, W) float32, zero at the slots without a Gaussian.
   `grid`: a grid_io.Grid (read_grid: a sparse file's rows, used as they are) or load_grid's dense dict (gathered into one first: the
   same rows, so the same x0 bit for bit).
@@ -139,7 +147,12 @@ def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="k
   call). scale_sort: the legacy boolean (True = sorted). Both render the same as the grid (bla/_test_scale_reencode.py: floor 0.1 px >= 56 dB PSNR
   against the original render over 5000 renders). rot_form (set_rot_form, after the sort): which of a Gaussian's 4 equivalent
   quaternions is stored -- keep (as fitted, in the camera frame: after the sort an effectively random one), canonical (largest
-  |w|), random (a fresh random one per call; rng: its generator, default a fresh one)."""
+  |w|), random (a fresh random one per call; rng: its generator, default a fresh one).
+  empty_opacity: the fitted Gaussians with opacity below it are written as the canonical empty Gaussian (empty_gaussian_rows: opacity
+  empty_opacity / 2, on its point (offset 0), isotropic at one pixel footprint, identity rotation, colour 0.5 grey) instead of their
+  fitted, invisible-but-arbitrary parameters; the slot stays valid (the hit mask is the point cloud's). null: off.
+  empty_form: the empty Gaussian's opacity and size -- footprint (as above) | floor (opacity at the logit clamp, -OPACITY_LOGIT_CLAMP;
+  every axis exactly at the scale floor, scale_floor_px of a pixel at its depth)."""
   # scale_order None: keep, or the legacy flag's choice; both given must agree
   e = normalize_encoding({**({"scale_order": scale_order} if scale_order is not None else {}), "scale_floor_px": scale_floor_px,
                           "scale_floor_mode": scale_floor_mode, "rot_form": rot_form, **({"scale_sort": scale_sort} if scale_sort is not None else {})})
@@ -191,9 +204,33 @@ def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="k
   scale = np.log(np.maximum(scales, 1e-8))
   color = (take("gaussian_colors") - 0.5) / SH_C0
 
+  rows = np.concatenate([opacity[:, None], scale, quat, color, offset], axis=-1).astype(np.float32)   # (N, CHANNELS)
+  if empty_opacity is not None and len(li):
+    empty = take("gaussian_opacities").reshape(-1) < float(empty_opacity)
+    if empty.any():
+      z = source["xyz_cam"].numpy()[li[empty], yi[empty], xi[empty], 2]
+      footprint = z / float(source["K_depth"][0, 0])
+      if empty_form == "floor":   # exactly the floor at the point's depth (the size the floor itself is: scale_floor_px of it)
+        footprint = float(scale_floor_px) * footprint
+      if floor is not None:   # as the fitted axes: max -> raised to the floor; add -> the channel is the excess over it
+        f = floor[empty, 0]
+        footprint = np.maximum(footprint, f) if scale_floor_mode == "max" else np.maximum(footprint - f, FLOOR_ADD_EPS * f)
+      rows[empty] = empty_gaussian_rows(footprint, float(empty_opacity), empty_form)
   x0 = np.zeros((CHANNELS,) + valid.shape, np.float32)
-  x0[:, li, yi, xi] = np.concatenate([opacity[:, None], scale, quat, color, offset], axis=-1).astype(np.float32).T
+  x0[:, li, yi, xi] = rows.T
   return x0                                                          # (CHANNELS, L, H, W)
+
+
+def empty_gaussian_rows(footprint, empty_opacity, empty_form="footprint"):
+  """(N, CHANNELS) raw x0 rows of the canonical empty Gaussian (encode_grid's empty_opacity) at N slots with these footprints (the
+  scale per axis, world units): opacity empty_opacity / 2 (logit), log-scale log(footprint) on all 3 axes, quaternion (1, 0, 0, 0),
+  SH0 0 (colour 0.5), offset 0. empty_form floor: the opacity logit at -OPACITY_LOGIT_CLAMP instead."""
+  o = 0.5 * empty_opacity
+  rows = np.zeros((len(footprint), CHANNELS), np.float32)
+  rows[:, 0] = -OPACITY_LOGIT_CLAMP if empty_form == "floor" else np.log(o / (1 - o))
+  rows[:, X0_SLICES["scale"]] = np.log(np.maximum(footprint, 1e-8))[:, None]
+  rows[:, X0_SLICES["rotation"].start] = 1.0
+  return rows
 
 
 SCALE, ROTATION, OFFSET = X0_SLICES["scale"], X0_SLICES["rotation"], X0_SLICES["offset"]
@@ -283,7 +320,7 @@ def matrix_to_quat(R):
 
 
 def format_projection(mean, std, hit, anchor_z, fx, scale_sort=False, scale_floor_px=None, scale_order=None, rot_form="keep",
-                      scale_floor_mode="max", quat="unit"):
+                      scale_floor_mode="max", quat="unit", empty_opacity=None, empty_form="footprint"):
   """A function on normalized x0 predictions (B, L, CHANNELS, H, W) that puts the valid slots' Gaussians into the training grids'
   format (encode_grid with this encoding): the scale axes ordered largest -> smallest (the rotation permuted to match, as
   sort_scale_axes), every axis at least scale_floor_px pixel footprints, the rotation a unit quaternion with w >= 0. For the sampler's
@@ -427,7 +464,7 @@ def build_shard_index(shards, out_dir):
   return grid_index, corpus, info
 
 
-def extra_dataset(name, spec, like, encoding, patch_size, out_dir):
+def extra_dataset(name, spec, like, encoding, patch_size, out_dir, dead_opacity=None):
   """An extra eval set (extra_sets.<name>) from another render file: max_meshes of its meshes (a random subset by (spec.seed, name);
   null: all), as sources their views with view number < max_source_view_num (null: all), targets drawn from all of the mesh's
   other views (the run's data.num_views per volume; kid: kid_selection). The grids of spec.grids_dir give the 'fit' and the
@@ -458,7 +495,7 @@ def extra_dataset(name, spec, like, encoding, patch_size, out_dir):
     read_features=inner_like.read_features)
   if grid_index is None:
     return ds
-  ds = GridTargetDataset(ds, grid_index, encoding, seeded=True)
+  ds = GridTargetDataset(ds, grid_index, encoding, seeded=True, dead_opacity=dead_opacity)
   ds.seed_targets = False
   return ds
 
@@ -494,11 +531,14 @@ class GridTargetDataset(Dataset):
   """Wraps a dataset of render items (gs_dataset.WTFeatureDataset) and adds each item's ground-truth Gaussians, "x0_raw"
   (CHANNELS, L, H, W) (see encode_grid, with `encoding`: its scale_order / scale_floor_px / rot_form), read from the grid file of its source view."""
 
-  def __init__(self, inner, grid_index, encoding=None, seeded=False, augment=None):
+  def __init__(self, inner, grid_index, encoding=None, seeded=False, augment=None, dead_opacity=None):
     """seeded: the random parts of the encoding (scale_order / rot_form random) and the target views are a function of the item's
     source view, the same in every epoch and every run (validation sets); otherwise fresh per call (training). augment: augment_x0's keyword arguments
-    (diffusion.augment), for the training set only; None: none."""
+    (diffusion.augment), for the training set only; None: none. dead_opacity (diffusion.dead_slots unoccupied's threshold; also
+    eval_diffusion's dead_slots_oracle): each item also has "dead" (L, H, W) bool, dead_mask (the valid slots with fitted opacity
+    below it), and the x0 statistics leave those slots out (stats_tag); None: no "dead", the items as before."""
     self.inner = inner
+    self.dead_opacity = None if dead_opacity is None else float(dead_opacity)
     self.seeded = seeded
     self.seed_targets = seeded   # eval_diffusion turns this off: it seeds the target views itself (its own, older convention)
     augment = dict(augment or {})
@@ -541,6 +581,8 @@ class GridTargetDataset(Dataset):
       else:
         x0 = shuffled
     item["x0_raw"] = torch.from_numpy(x0).half()
+    if self.dead_opacity is not None:
+      item["dead"] = torch.from_numpy(dead_mask(grid, self.dead_opacity))
     return item
 
 
@@ -551,7 +593,53 @@ def encoding_tag(encoding):
   parts = parts + ([f"floor{float(e['scale_floor_px']):g}px" + ("add" if e["scale_floor_mode"] == "add" else "")]
                    if e["scale_floor_px"] is not None else [])
   parts += [f"rot{e['rot_form']}"] if e["rot_form"] != "keep" else []
+  parts += [f"empty{float(e['empty_opacity']):g}" + ("floor" if e["empty_form"] == "floor" else "")] if e["empty_opacity"] is not None else []
   return "_".join(parts)
+
+
+DEAD_SLOTS_MODES = ("off", "unoccupied")
+DEAD_SLOTS_DEFAULTS = dict(mode="off", opacity=0.01)   # diffusion.dead_slots without the key: off
+
+
+def normalize_dead_slots(d):
+  """diffusion.dead_slots (or a checkpoint's x0_dead_slots; None / missing keys: the defaults, off) -> {"mode", "opacity"}. mode off
+  (YAML's boolean false / null read as off) | unoccupied: the training treats the slots whose FITTED opacity is below `opacity` as
+  slots without a depth-peel hit (dead_mask): noise in the network input, no x0 / rendering loss there (rendered as pruned), and
+  out of the x0 statistics. Sampling is unchanged (the model gets the depth peel's hit mask: it cannot know which slots are dead)."""
+  d = {**DEAD_SLOTS_DEFAULTS, **dict(d or {})}
+  unknown = sorted(set(d) - set(DEAD_SLOTS_DEFAULTS))
+  if unknown:
+    raise ValueError(f"diffusion.dead_slots: unknown keys {unknown}")
+  mode = "off" if d["mode"] in (False, None) else str(d["mode"])
+  if mode not in DEAD_SLOTS_MODES:
+    raise ValueError(f"diffusion.dead_slots.mode must be one of {DEAD_SLOTS_MODES}, got {d['mode']!r}")
+  if not 0 < float(d["opacity"]) < 1:
+    raise ValueError(f"diffusion.dead_slots.opacity must be in (0, 1), got {d['opacity']!r}")
+  return {"mode": mode, "opacity": float(d["opacity"])}
+
+
+def dead_threshold(dead_slots):
+  """The fitted-opacity threshold of diffusion.dead_slots mode unoccupied, else None (off)."""
+  d = normalize_dead_slots(dead_slots)
+  return d["opacity"] if d["mode"] == "unoccupied" else None
+
+
+def dead_mask(grid, threshold):
+  """(L, H, W) bool: the grid's valid slots whose fitted opacity (as stored, unclamped, full precision) is below threshold."""
+  if not isinstance(grid, Grid):
+    grid = Grid.from_dense(grid)
+  out = np.zeros(grid.valid.shape, bool)
+  li, yi, xi = grid.idx
+  out[li, yi, xi] = np.asarray(grid.rows["gaussian_opacities"]).reshape(-1) < float(threshold)
+  return out
+
+
+def stats_tag(dataset):
+  """The x0 moments cache subdirectory of a GridTargetDataset: its encoding's (encoding_tag), + deadunocc<threshold> when its dead
+  slots are left out of the statistics (dead_opacity, diffusion.dead_slots unoccupied)."""
+  tag = encoding_tag(dataset.encoding)
+  thr = getattr(dataset, "dead_opacity", None)
+  return "_".join(p for p in (tag, f"deadunocc{float(thr):g}" if thr is not None else "") if p)
 
 
 MOMENTS_DIR = ".x0_moments"
@@ -584,8 +672,8 @@ def _grid_moments(dataset, i, path, cache_dir):
   dir)."""
   if callable(cache_dir):
     cache_dir = cache_dir(path)
-  if cache_dir and encoding_tag(dataset.encoding):
-    cache_dir = os.path.join(cache_dir, encoding_tag(dataset.encoding))
+  if cache_dir and stats_tag(dataset):   # (the encoding's tag, + the dead slots' when they are left out)
+    cache_dir = os.path.join(cache_dir, stats_tag(dataset))
   cache, stamp = _moments_entry(path, cache_dir)
   if cache and os.path.exists(cache):
     try:   # (a file another run is replacing right now is complete either way: the writer below is atomic; an unreadable one is
@@ -596,7 +684,10 @@ def _grid_moments(dataset, i, path, cache_dir):
       pass
   item = dataset.inner[i]
   grid = read_grid(path)
-  x = torch.from_numpy(encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), **dataset.encoding))[:, item["source"]["hit"]].double()   # (CHANNELS, valid slots), full precision
+  hit = item["source"]["hit"]
+  if getattr(dataset, "dead_opacity", None) is not None:   # diffusion.dead_slots unoccupied: the dead slots are not valid ones here
+    hit = hit & ~torch.from_numpy(dead_mask(grid, dataset.dead_opacity))
+  x = torch.from_numpy(encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), **dataset.encoding))[:, hit].double()   # (CHANNELS, valid slots), full precision
   if x.shape[1]:
     moments = (x.sum(1).numpy(), x.square().sum(1).numpy(), x.shape[1], x.amin(1).numpy(), x.amax(1).numpy())
   else:   # a grid without a Gaussian: no moments (compute_stats raises when no grid has any)
@@ -1843,7 +1934,7 @@ class GSDiffusionModel(nn.Module):
     return (1 - a).expand_as(x_net).to(x_net.dtype)
 
   def training_loss(self, image, hit, x0_raw, seeds=None, return_pred=False, t=None, condition=None, x0_input_raw=None,
-                    corrector=False):
+                    corrector=False, dead=None):
     """The masked x0 loss. Returns (loss, parts, counts): parts = per-field and per-t-bucket detached means, counts the number of valid
     slots each is a mean over (a bucket can be empty: it is not a mean then, and must not be logged). seeds: per-volume seeds
     for the timesteps and the noise (validation); None: the global random stream. return_pred: also the prediction x0_hat
@@ -1863,7 +1954,10 @@ class GSDiffusionModel(nn.Module):
     denoiser's timesteps, noise (at the invalid slots), packing and condition (Correction Training, K_train = 1). split_branches:
     C's loss has D's form (the branch outputs' 16 channels, each opacity on its own), its parts D's too ("merged", "opacity_<branch>"
     and the merged prediction's per field / t bucket), "x0_hat" the merged prediction. False: the call, and its random streams, as
-    without a corrector."""
+    without a corrector.
+    dead (diffusion.dead_slots unoccupied): (B, L, H, W) bool, hit slots treated as slots without a hit -- the network input there
+    is the noise (as at the invalid slots) and they are in no loss (the x0 loss, its parts, the split form, the corrector's); the
+    token packing (and mask_attn's mask) stay the hit mask's, as when sampling. None: every hit slot, as before."""
     if corrector and not self.has_corrector:
       raise ValueError("training_loss(corrector=True): the model has no corrector (diffusion.corrector.enabled)")
     feats = self._feats(image)
@@ -1887,7 +1981,8 @@ class GSDiffusionModel(nn.Module):
     else:
       t_ch = t5 = t[:, :, None, None, None]
       t_head = t
-    a = hit[:, :, None].to(x0.dtype)                                                 # (B, L, 1, H, W): the validity mask
+    live = hit if dead is None else hit & ~dead.to(hit.device, torch.bool)           # dead_slots unoccupied: the dead ones out
+    a = live[:, :, None].to(x0.dtype)                                                # (B, L, 1, H, W): the validity mask
     x_net = self._net_input(a * ((1 - t_ch) * x0_in + t_ch * eps) + (1 - a) * eps, a)  # WT Eq. 7: invalid slots see the max noise
     drop = None
     if condition is None:

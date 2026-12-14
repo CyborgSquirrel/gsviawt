@@ -52,6 +52,9 @@ Not in conf/eval_diffusion.yaml (so a default eval's summary.json config stays a
                        = the last step's x0 prediction decoded) and trajectory/metrics.csv (every METRIC of x_t and of x0_hat
                        decoded, per step, at the volume's target views, sample 0). +trajectory_dtype: the npz's float dtype
                        (default float16)
+  +dead_slots_oracle=true  an ORACLE for analysis: the sample's (and onestep's) dead slots -- the volume's fitted Gaussians with
+                       opacity below +dead_slots_oracle_opacity (default: the run's diffusion.dead_slots.opacity, 0.01) -- get opacity 0
+                       at decode, before rendering / KID / save_gaussians (needs the grids, as fit)
 corrector_k (diffusion.corrector runs; null = 1): the corrector calls per sampler step (GSDiffusionModel.sample's; 0 = the denoiser
 alone), for onestep and the samples alike; an error for a run without a corrector."""
 import contextlib as ctl
@@ -177,9 +180,16 @@ def fixed_targets_dataset(ds, selection):
     allow_source_as_target=False, depth_size=inner.depth_size, image_size=inner.image_size, read_features=inner.read_features)
   if inner is ds:
     return out
-  out = gd.GridTargetDataset(out, ds.grid_index, ds.encoding, seeded=True)
+  out = gd.GridTargetDataset(out, ds.grid_index, ds.encoding, seeded=True, dead_opacity=getattr(ds, "dead_opacity", None))
   out.seed_targets = False
   return out
+
+
+def dead_slots_oracle(g, dead):
+  """+dead_slots_oracle: the decoded Gaussians g (opacity (K, L, 1, H, W)) with opacity 0 at the dead slots (dead (1 or K, L, H, W)
+  bool: the fitted grid's slots under the threshold, GridTargetDataset's "dead"); every other value unchanged."""
+  live = (~dead.to(g["opacity"].device, torch.bool))[:, :, None].to(g["opacity"].dtype)
+  return {**g, "opacity": g["opacity"] * live}
 
 
 extra_dataset = gd.extra_dataset   # (moved to gs_diffusion: train_gs.py's data.extra_val_sets builds its sets with it too)
@@ -417,6 +427,16 @@ def main(cfg):
   corr_k = corrector_k(cfg, model)
   ck = {} if corr_k is None else {"corrector_k": corr_k}   # (no corrector: the sampler calls exactly as before)
 
+  oracle_thr = None
+  if bool(cfg.get("dead_slots_oracle", False)):   # the fitted grid's dead slots: every scored set's items get their "dead" mask
+    oracle_thr = float(cfg.get("dead_slots_oracle_opacity") or train_gs.dead_slots(run)["opacity"])
+    for name in sets:
+      if not isinstance(datasets[name], gd.GridTargetDataset):
+        raise SystemExit(f"dead_slots_oracle: set {name} has no grids (grids_dir null)")
+      datasets[name].dead_opacity = oracle_thr
+    print(f"dead_slots_oracle: the samples' slots with fitted opacity < {oracle_thr:g} get opacity 0", flush=True)
+  oracle = lambda g, b: g if oracle_thr is None else dead_slots_oracle(g, b["dead"])
+
   rows, view_rows = {s: [] for s in outs}, {s: [] for s in outs}
   for ckpt_path in cfg.checkpoints:
     has_ema = False if ckpt_path == "init" else load_checkpoint(module, ckpt_path)
@@ -460,8 +480,8 @@ def main(cfg):
               fit_g = model.decode(model.normalize(batch["x0_raw"].to(device).float()), floor)
               once["fit"] = M(render(model, batch, fit_g, views, device))
             if "onestep" not in skip:
-              once["onestep"] = M(render(model, batch, model.sample(image, hit, seeds=seeds[:1], steps=1, project=project, floor=floor,
-                                                                    **ck), views, device))
+              once["onestep"] = M(render(model, batch, oracle(model.sample(image, hit, seeds=seeds[:1], steps=1, project=project,
+                                                                           floor=floor, **ck), batch), views, device))
             key = {"checkpoint": ckpt_path, "weights": weights, "set": set_name, "volume": i,
                    "mesh": int(item["mesh_index"]), "source_view": int(item["source_view"])}
             if kid_on:   # the GT's features (the same in every run: cached per render file and view)
@@ -509,6 +529,7 @@ def main(cfg):
                                   "x0_hat_last": model.decode(rec.last_x0_hat[:1], floor)},
                                  batch, device, model.max_sh_degree)
                   traj_rows[out_key] += [{**key, **r} for r in rec.rows]
+              g = oracle(g, batch)   # (dead_slots_oracle; else g itself)
               samples = [render(model, batch, {k: v[j:j + 1] for k, v in g.items()}, views, device) for j in range(K)]
               if save_g:
                 save_gaussians(os.path.join(outs[out_key], "gaussians", f"{set_name}_{i}.npz"),
