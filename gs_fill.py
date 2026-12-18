@@ -34,6 +34,7 @@ QUAT = slice(4, 8)
 FILL_MODES = ("off", "on")
 FILL_FREES = ("none", "dead", "importance")
 FILL_DEFAULTS = dict(mode="off", nohit=True, free="none", opacity_threshold=0.01, prune_frac=0.5, masks=None)
+FILL_DTYPE = torch.float32      # fill_x0: the fill's dtype (float64 is ~18x slower on consumer GPUs; equal to fs_compute to ~1e-5)
 TRAIN_VIEWS = tuple(range(0, 45, 5))   # the importance's views (with the anchor)
 IMPORTANCE_LAYOUT = "importance_low"
 
@@ -108,11 +109,12 @@ def push_pull(v, w):
   return filled[:, :, :h, :wd]
 
 
-def fill_layers(x, src, dst):
+def fill_layers(x, src, dst, pyramid_dtype=None):
   """x (N, C, H, W) raw x0 maps (one layer each), src / dst (N, H, W) bool -> x with its dst slots filled from its src slots
   (a new tensor; the other slots unchanged). fs_compute.fill_layer per map: quaternions sign-aligned to the map's mean axis
   (principal eigenvector of sum q q^T over src) before the push-pull, renormalized (an average that cancels: the mean axis) and
-  put back to w >= 0 after; a map with dst but no src: its dst 0."""
+  put back to w >= 0 after; a map with dst but no src: its dst 0. pyramid_dtype: the push-pull's dtype (None: x's); the sign
+  alignment and the renormalization stay in x's."""
   out = x.clone()
   has_src, has_dst = src.flatten(1).any(1), dst.flatten(1).any(1)
   for i in torch.nonzero(has_dst & ~has_src)[:, 0].tolist():
@@ -125,7 +127,7 @@ def fill_layers(x, src, dst):
   ev = torch.linalg.eigh(torch.einsum("nihw,njhw->nij", q * s[:, None].to(q.dtype), q))[1][..., -1]   # (n, 4)
   sign = torch.where(torch.einsum("ni,nihw->nhw", ev, q) < 0, -1.0, 1.0).to(q.dtype)
   y[:, QUAT] = q * sign[:, None]
-  f = push_pull(y, s)
+  f = push_pull(y if pyramid_dtype is None else y.to(pyramid_dtype), s).to(y.dtype)
   qf = f[:, QUAT]
   nq = qf.norm(dim=1, keepdim=True)
   qf = torch.where(nq > 1e-6, qf / nq.clamp_min(1e-12), ev[:, :, None, None].expand_as(qf))
@@ -134,18 +136,19 @@ def fill_layers(x, src, dst):
   return out
 
 
-def fill_x0(x0, hit, free=None, nohit=True, dtype=torch.float64):
+def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None):
   """The fill of one grid's raw x0 (C, L, H, W) (tensor, any float dtype, any device): free (L, H, W) bool (None: no free slots)
   filled from the kept hit slots and set to OFF_LOGIT; then (nohit) the slots without a hit filled from all hit slots
-  (fs_compute.run_one's T1 and whole-layer passes). -> (C, L, H, W) float32."""
+  (fs_compute.run_one's T1 and whole-layer passes). -> (C, L, H, W) float32. pyramid_dtype: the push-pulls' (float32 by default:
+  float64 is ~18x slower on consumer GPUs; the result is fs_compute's (float64) to ~1e-6, tests/test_smooth_fill.py)."""
   hit = hit.to(x0.device, torch.bool)
   x = x0.to(dtype).transpose(0, 1)                                # (L, C, H, W)
   if free is not None:
     free = free.to(x0.device, torch.bool)
-    x = fill_layers(x, hit & ~free, free)
+    x = fill_layers(x, hit & ~free, free, pyramid_dtype)
     x[:, 0] = torch.where(free, torch.full_like(x[:, 0], OFF_LOGIT), x[:, 0])
   if nohit:
-    x = fill_layers(x, hit, ~hit)
+    x = fill_layers(x, hit, ~hit, pyramid_dtype)
   return x.transpose(0, 1).float().contiguous()
 
 

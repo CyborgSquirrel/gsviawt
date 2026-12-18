@@ -46,6 +46,7 @@ import json
 import logging
 import math
 import os
+import time
 import sys
 
 import gsplat
@@ -883,7 +884,18 @@ class GSLightningModule(pl.LightningModule):
   def on_after_batch_transfer(self, batch, dataloader_idx):
     """diffusion.fill: the loader's unfilled x0 filled on the device (fill_batch); any other batch unchanged."""
     if isinstance(batch, dict) and "fill_pending" in batch:
-      return fill_batch(batch, self.device, x0_fill(self.cfg)["nohit"])
+      if not os.environ.get("GSVIAWT_FILL_TIMING"):
+        return fill_batch(batch, self.device, x0_fill(self.cfg)["nohit"])
+      # GSVIAWT_FILL_TIMING=1 (profiling only: the synchronizes stall the pipeline): the fill's GPU time, logged every 200 batches
+      torch.cuda.synchronize()
+      t0 = time.perf_counter()
+      out = fill_batch(batch, self.device, x0_fill(self.cfg)["nohit"])
+      torch.cuda.synchronize()
+      self._fill_t = getattr(self, "_fill_t", []) + [time.perf_counter() - t0]
+      if len(self._fill_t) % 200 == 0:
+        log.info("FILLTIME %d batches: mean %.1f ms / batch (last 200 %.1f ms)", len(self._fill_t),
+                 1e3 * np.mean(self._fill_t), 1e3 * np.mean(self._fill_t[-200:]))
+      return out
     return batch
 
   def training_step(self, batch, batch_idx):

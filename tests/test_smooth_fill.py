@@ -105,7 +105,10 @@ def test_fill_equals_fs_compute(seed):
     ref = fs_reference(ns, x, hit, fr)
     got = gs_fill.fill_x0(torch.from_numpy(x), torch.from_numpy(hit), None if fr is None else torch.from_numpy(fr))
     assert got.dtype == torch.float32
-    np.testing.assert_allclose(got.numpy(), ref.astype(np.float32), rtol=0, atol=1e-6)
+    np.testing.assert_allclose(got.numpy(), ref.astype(np.float32), rtol=0, atol=1e-5)          # float32 (the default)
+    exact = gs_fill.fill_x0(torch.from_numpy(x), torch.from_numpy(hit), None if fr is None else torch.from_numpy(fr),
+                            dtype=torch.float64)
+    np.testing.assert_allclose(exact.numpy(), ref.astype(np.float32), rtol=0, atol=1e-6)        # float64: fs_compute's arithmetic
     if CUDA:
       gc = gs_fill.fill_x0(torch.from_numpy(x).cuda(), torch.from_numpy(hit), None if fr is None else torch.from_numpy(fr))
       np.testing.assert_allclose(gc.cpu().numpy(), ref.astype(np.float32), rtol=0, atol=1e-5)
@@ -160,7 +163,7 @@ def test_real_grid_equals_fs_compute():
   fill = {"mode": "on", "free": "dead"}
   free = gs_fill.free_dense(grid, fill)
   got = gs_fill.apply_fill(x0, grid, h, fill)
-  np.testing.assert_allclose(got, fs_reference(ns, x0.astype(np.float64), h, free).astype(np.float32), rtol=0, atol=1e-6)
+  np.testing.assert_allclose(got, fs_reference(ns, x0.astype(np.float64), h, free).astype(np.float32), rtol=0, atol=1e-5)
 
 
 # ---------------------------------------------------------------- dataset: free masks, the importance file
