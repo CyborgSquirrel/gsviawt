@@ -135,6 +135,15 @@ def fill_batch(batch, device, nohit):
   return batch
 
 
+def fill_on_device(dm):
+  """diffusion.fill: the loaders Lightning trains / validates with (GSDataModule's) leave the fill to the device
+  (GSLightningModule.on_after_batch_transfer: the loader can't push-pull ~15 grids/s); the datasets read directly (previews,
+  eval_diffusion) fill themselves."""
+  for ds in [getattr(dm, "train_ds", None), *(getattr(dm, "val_datasets", None) or {}).values()]:
+    if isinstance(ds, gs_diffusion.GridTargetDataset):
+      ds.fill_in_loader = False
+
+
 def dead_kw(cfg, batch, device):
   """GSDiffusionModel.training_loss's dead= of diffusion.dead_slots unoccupied ({} when off: the call exactly as before)."""
   if gs_diffusion.dead_threshold(dead_slots(cfg)) is None:
@@ -683,16 +692,8 @@ class GSDataModule(pl.LightningDataModule):
     if not self.val_datasets:
       self.val_datasets = {"val": _EmptyDataset()}
 
-  def _fill_on_device(self):
-    """diffusion.fill: the loaders Lightning trains / validates with leave the fill to the device (GSLightningModule.
-    on_after_batch_transfer: the loader can't push-pull ~15 grids/s); the datasets read directly (previews, eval_diffusion) fill
-    themselves."""
-    for ds in [self.train_ds, *self.val_datasets.values()]:
-      if isinstance(ds, gs_diffusion.GridTargetDataset):
-        ds.fill_in_loader = False
-
   def train_dataloader(self):
-    self._fill_on_device()
+    fill_on_device(self)
     # data.repeat: an epoch is that many passes over the training volumes (each access draws its own targets, t and noise);
     # self.train_ds itself (the previews' "train" stage) is not repeated
     repeat = int(self.cfg.data.get("repeat", 1))
@@ -733,7 +734,7 @@ class GSDataModule(pl.LightningDataModule):
     self.reseed_lightning()
 
   def val_dataloader(self):
-    self._fill_on_device()
+    fill_on_device(self)
     self._val_generators = {name: torch.Generator() for name in self.val_datasets}
     self.reseed_lightning()
     return [

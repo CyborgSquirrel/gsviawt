@@ -758,7 +758,7 @@ def compute_stats(dataset, grid_index, cache_dir=None):
   hi = np.full(CHANNELS, -np.inf)
   count = 0
   fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
-  if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill with free slots: a fill per grid -- the uncached ones in parallel
+  if fill["mode"] == "on":   # diffusion.fill: its own (uncached at first) moments, a fill per grid with free slots -- in parallel
     moments = _MomentsJobs(dataset, grid_index, cache_dir)
     workers = min(16, os.cpu_count() or 1)
     it = iter(torch.utils.data.DataLoader(moments, batch_size=None, num_workers=workers, collate_fn=lambda m: m,
