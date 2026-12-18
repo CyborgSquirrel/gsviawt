@@ -180,7 +180,8 @@ def fixed_targets_dataset(ds, selection):
     allow_source_as_target=False, depth_size=inner.depth_size, image_size=inner.image_size, read_features=inner.read_features)
   if inner is ds:
     return out
-  out = gd.GridTargetDataset(out, ds.grid_index, ds.encoding, seeded=True, dead_opacity=getattr(ds, "dead_opacity", None))
+  out = gd.GridTargetDataset(out, ds.grid_index, ds.encoding, seeded=True, dead_opacity=getattr(ds, "dead_opacity", None),
+                             fill=getattr(ds, "fill", None))
   out.seed_targets = False
   return out
 
@@ -352,7 +353,7 @@ def eval_datasets(cfg, run, dm):
     if name in datasets:
       raise SystemExit(f"extra_sets.{name}: the run has a validation set of that name")
     datasets[name] = extra_dataset(name, spec, next(iter(dm.val_datasets.values())), train_gs.x0_encoding(run), run.model.patch_size,
-                                   cfg.out)
+                                   cfg.out, fill=train_gs.x0_fill(run))
     set_skip[name] = set(spec.get("skip_methods") or [])
   return datasets, set_skip
 

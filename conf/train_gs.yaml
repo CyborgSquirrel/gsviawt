@@ -566,6 +566,19 @@ diffusion:
   dead_slots:
     mode: "off"                # "off" | unoccupied
     opacity: 0.01
+  # Smooth fill of the x0 parameter maps (gs_fill; = bla/fill_split_spectra/fs_compute.py's T1 + whole-layer passes), per grid:
+  # free hit slots push-pull filled from the kept hit slots and set to opacity logit -7 (off), then (nohit) the slots without a hit
+  # push-pull filled from all hit slots. nohit: the no-hit slots of every kept token (>= 1 hit) get the noisy grid as network input
+  # (training AND sampling) and are in the x0 loss; the freed hit slots are supervised (to "off") like any hit slot. Rendering loss,
+  # token packing: unchanged (hit slots). x0 statistics: hit slots, own cache dir. Training fills on the GPU (on_after_batch_transfer).
+  # Off (or a config without the key): as before, bit for bit
+  fill:
+    mode: "off"                # "off" | "on"
+    nohit: true
+    free: none                 # none | dead (fitted opacity < opacity_threshold) | importance (dead + least important prune_frac)
+    opacity_threshold: 0.01
+    prune_frac: 0.5
+    masks: null                # free importance: directory of compute_importance.py's files (one per packed grids.h5)
   # Render-invariant augmentation of the TRAINING grids (gs_diffusion.augment_x0; the statistics, validations and eval are not
   # augmented): the same Gaussians written down differently. Meant for rendering-only training (x0_weight=0): with the x0 loss on, a
   # shuffled target is unpredictable.

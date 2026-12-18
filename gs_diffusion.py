@@ -47,6 +47,7 @@ import gs_dataset
 from gs_dataset import OPENGL_TO_OPENCV, rotate_quats_wxyz
 from gs_decoder import AttentionBlock, apply_rope, rope_cos_sin
 import grid_io
+import gs_fill
 from grid_io import Grid, grid_shape, load_grid, read_grid  # noqa: F401  (load_grid: the dense dict, for the callers that want it)
 from util import register_eval_resolver
 
@@ -465,7 +466,7 @@ def build_shard_index(shards, out_dir):
   return grid_index, corpus, info
 
 
-def extra_dataset(name, spec, like, encoding, patch_size, out_dir, dead_opacity=None):
+def extra_dataset(name, spec, like, encoding, patch_size, out_dir, dead_opacity=None, fill=None):
   """An extra eval set (extra_sets.<name>) from another render file: max_meshes of its meshes (a random subset by (spec.seed, name);
   null: all), as sources their views with view number < max_source_view_num (null: all), targets drawn from all of the mesh's
   other views (the run's data.num_views per volume; kid: kid_selection). The grids of spec.grids_dir give the 'fit' and the
@@ -496,7 +497,7 @@ def extra_dataset(name, spec, like, encoding, patch_size, out_dir, dead_opacity=
     read_features=inner_like.read_features)
   if grid_index is None:
     return ds
-  ds = GridTargetDataset(ds, grid_index, encoding, seeded=True, dead_opacity=dead_opacity)
+  ds = GridTargetDataset(ds, grid_index, encoding, seeded=True, dead_opacity=dead_opacity, fill=fill)
   ds.seed_targets = False
   return ds
 
@@ -532,13 +533,21 @@ class GridTargetDataset(Dataset):
   """Wraps a dataset of render items (gs_dataset.WTFeatureDataset) and adds each item's ground-truth Gaussians, "x0_raw"
   (CHANNELS, L, H, W) (see encode_grid, with `encoding`: its scale_order / scale_floor_px / rot_form), read from the grid file of its source view."""
 
-  def __init__(self, inner, grid_index, encoding=None, seeded=False, augment=None, dead_opacity=None):
+  def __init__(self, inner, grid_index, encoding=None, seeded=False, augment=None, dead_opacity=None, fill=None):
     """seeded: the random parts of the encoding (scale_order / rot_form random) and the target views are a function of the item's
     source view, the same in every epoch and every run (validation sets); otherwise fresh per call (training). augment: augment_x0's keyword arguments
     (diffusion.augment), for the training set only; None: none. dead_opacity (diffusion.dead_slots unoccupied's threshold; also
     eval_diffusion's dead_slots_oracle): each item also has "dead" (L, H, W) bool, dead_mask (the valid slots with fitted opacity
-    below it), and the x0 statistics leave those slots out (stats_tag); None: no "dead", the items as before."""
+    below it), and the x0 statistics leave those slots out (stats_tag); None: no "dead", the items as before.
+    fill (diffusion.fill, gs_fill; None / off: none): "x0_raw" is the filled grid (gs_fill.fill_x0: the free slots, then the slots
+    without a hit). fill_in_loader False (the training's datasets: train_gs fills on the GPU, in on_after_batch_transfer): the item
+    keeps the unfilled x0 and carries "fill_pending" True and (free slots) "fill_free" (L, H, W) bool for it; the x0 statistics
+    are the filled grids' either way."""
     self.inner = inner
+    self.fill = gs_fill.normalize_fill(fill)
+    self.fill_in_loader = True
+    if self.fill["mode"] == "on" and dead_opacity is not None:
+      raise ValueError("diffusion.fill with diffusion.dead_slots unoccupied: one or the other")
     self.dead_opacity = None if dead_opacity is None else float(dead_opacity)
     self.seeded = seeded
     self.seed_targets = seeded   # eval_diffusion turns this off: it seeds the target views itself (its own, older convention)
@@ -550,6 +559,8 @@ class GridTargetDataset(Dataset):
     if self.shuffle_target not in SHUFFLE_TARGETS:
       raise ValueError(f"augment.slot_shuffle_target must be one of {SHUFFLE_TARGETS}, got {self.shuffle_target!r}")
     self.augment = augment if augment.get("slot_shuffle") else None   # the default: off
+    if self.augment and self.fill["mode"] == "on":
+      raise ValueError("diffusion.fill with diffusion.augment.slot_shuffle: not implemented")
     self.grid_index = grid_index
     self.encoding = normalize_encoding(encoding)
     self.volumes = inner.volumes   # the preview code reads the volumes' mesh/view columns
@@ -575,6 +586,15 @@ class GridTargetDataset(Dataset):
     # lose < 2% of the channel's std; the model upcasts it
     rng = np.random.default_rng(int(item["source_view"])) if self.seeded else None
     x0 = encode_grid(grid, item["source"], rng=rng, **self.encoding)
+    if self.fill["mode"] == "on":   # diffusion.fill: the free slots, then the slots without a hit (gs_fill)
+      ref = self.grid_index[item["source_view"]]
+      if self.fill_in_loader:
+        x0 = gs_fill.apply_fill(x0, grid, item["source"]["hit"].numpy(), self.fill, ref)
+      else:
+        item["fill_pending"] = True
+        free = gs_fill.free_dense(grid, self.fill, ref)
+        if free is not None:
+          item["fill_free"] = torch.from_numpy(free)
     if self.augment:   # a fresh stream per call: torch's RNG is seeded per dataloader worker
       shuffled = augment_x0(x0, item["source"], np.random.default_rng(int(torch.randint(2 ** 62, ()))), **self.augment)
       if self.shuffle_target == "canonical":
@@ -640,7 +660,8 @@ def stats_tag(dataset):
   slots are left out of the statistics (dead_opacity, diffusion.dead_slots unoccupied)."""
   tag = encoding_tag(dataset.encoding)
   thr = getattr(dataset, "dead_opacity", None)
-  return "_".join(p for p in (tag, f"deadunocc{float(thr):g}" if thr is not None else "") if p)
+  fill = gs_fill.fill_tag(getattr(dataset, "fill", None))   # diffusion.fill: its own caches (also nohit only, whose numbers match)
+  return "_".join(p for p in (tag, f"deadunocc{float(thr):g}" if thr is not None else "", fill) if p)
 
 
 MOMENTS_DIR = ".x0_moments"
@@ -688,7 +709,11 @@ def _grid_moments(dataset, i, path, cache_dir):
   hit = item["source"]["hit"]
   if getattr(dataset, "dead_opacity", None) is not None:   # diffusion.dead_slots unoccupied: the dead slots are not valid ones here
     hit = hit & ~torch.from_numpy(dead_mask(grid, dataset.dead_opacity))
-  x = torch.from_numpy(encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), **dataset.encoding))[:, hit].double()   # (CHANNELS, valid slots), full precision
+  x0 = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), **dataset.encoding)
+  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill: the freed hit slots' values (nohit alone: no hit slot changes)
+    x0 = gs_fill.apply_fill(x0, grid, hit.numpy(), {**fill, "nohit": False}, path)
+  x = torch.from_numpy(x0)[:, hit].double()   # (CHANNELS, valid slots), full precision
   if x.shape[1]:
     moments = (x.sum(1).numpy(), x.square().sum(1).numpy(), x.shape[1], x.amin(1).numpy(), x.amax(1).numpy())
   else:   # a grid without a Gaussian: no moments (compute_stats raises when no grid has any)
@@ -706,6 +731,20 @@ def _grid_moments(dataset, i, path, cache_dir):
   return moments
 
 
+class _MomentsJobs(Dataset):
+  """compute_stats's per-grid moments as a dataset (in order: the totals are the sequential loop's)."""
+
+  def __init__(self, dataset, grid_index, cache_dir):
+    self.dataset, self.grid_index, self.cache_dir = dataset, grid_index, cache_dir
+
+  def __len__(self):
+    return len(self.dataset)
+
+  def __getitem__(self, i):
+    torch.set_num_threads(1)
+    return _grid_moments(self.dataset, i, self.grid_index[int(self.dataset.volumes.df["view_idx"][i])], self.cache_dir)
+
+
 def compute_stats(dataset, grid_index, cache_dir=None):
   """Per-channel (mean, std, min, max) of the x0 channels over the VALID slots of `dataset`'s volumes (the training grids). The
   moments of each grid are cached in cache_dir, so the pass over the grids happens once; the volumes are read without their
@@ -718,9 +757,16 @@ def compute_stats(dataset, grid_index, cache_dir=None):
   lo = np.full(CHANNELS, np.inf)
   hi = np.full(CHANNELS, -np.inf)
   count = 0
+  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill with free slots: a fill per grid -- the uncached ones in parallel
+    moments = _MomentsJobs(dataset, grid_index, cache_dir)
+    workers = min(16, os.cpu_count() or 1)
+    it = iter(torch.utils.data.DataLoader(moments, batch_size=None, num_workers=workers, collate_fn=lambda m: m,
+                                          prefetch_factor=4 if workers else None, persistent_workers=False))
+  else:
+    it = (_grid_moments(dataset, i, grid_index[int(dataset.volumes.df["view_idx"][i])], cache_dir) for i in range(len(dataset)))
   try:
-    for i in range(len(dataset)):
-      s, s2, n, lo_i, hi_i = _grid_moments(dataset, i, grid_index[int(dataset.volumes.df["view_idx"][i])], cache_dir)
+    for s, s2, n, lo_i, hi_i in it:
       total += s
       total2 += s2
       count += n
@@ -1679,6 +1725,7 @@ class GSDiffusionModel(nn.Module):
   decode_clamp = "channel"   # diffusion.decode_clamp (set in __init__)
   floor_add_px = None        # diffusion.scale_encoding.scale_floor_px with scale_floor_mode add (set in __init__): the decode adds it
   token_drop = "none"        # diffusion.token_drop (set in __init__)
+  fill_nohit = False         # diffusion.fill nohit (set in __init__)
   cond_dropout_p = 0.0       # diffusion.cond_dropout.p (set in __init__): 0 = never dropped, nothing drawn
   guidance = GUIDANCE_DEFAULTS   # diffusion.cfg, normalized (set in __init__): scale 1 = conditional only, one forward per step
   colour_noise = {"mode": "joint", "draw": "cond_uniform"}   # diffusion.colour_noise, normalized (set in __init__)
@@ -1796,6 +1843,21 @@ class GSDiffusionModel(nn.Module):
     self.token_drop = str(d.get("token_drop", "none"))   # (configs without the key: every token, as before)
     if self.token_drop not in TOKEN_DROPS:
       raise SystemExit(f"diffusion.token_drop must be one of {TOKEN_DROPS}, got {self.token_drop!r}")
+    fill = gs_fill.normalize_fill(dict(d.fill) if d.get("fill") is not None else None)   # diffusion.fill (configs without the key: off)
+    self.fill_nohit = fill["mode"] == "on" and fill["nohit"]
+    if fill["mode"] == "on" and normalize_dead_slots(dict(d.dead_slots) if d.get("dead_slots") is not None else None)["mode"] != "off":
+      raise SystemExit("diffusion.fill with diffusion.dead_slots unoccupied: one or the other")
+
+  def input_mask(self, hit):
+    """(B, L, H, W) bool: the slots whose network input is the noisy grid (the others: pure noise) and that are in the x0 loss --
+    the hit mask; diffusion.fill nohit: every slot of a token with at least one hit (token_keep empty), the filled slots without a
+    hit included. Sampling feeds those slots' state back the same way."""
+    if not self.fill_nohit:
+      return hit
+    b, l, h, w = hit.shape
+    p = self.patch_size
+    keep = token_keep(hit, p, "empty").reshape(b, l, h // p, 1, w // p, 1)
+    return keep.expand(b, l, h // p, p, w // p, p).reshape(b, l, h, w)
 
   def pack(self, hit):
     """The PackIndex of diffusion.token_drop for this hit mask (B, L, H, W), or None (token_drop none: the dense trunk)."""
@@ -1856,7 +1918,7 @@ class GSDiffusionModel(nn.Module):
     condition: True (conditional) | False (unconditional: every sample's image tokens the null) | a (B,) bool tensor (True = that
     sample conditioned). feats: the backbone's features of image, if already computed (then image is not read)."""
     feats = self._feats(image) if feats is None else feats
-    a = hit[:, :, None].to(x_net.dtype)
+    a = self.input_mask(hit)[:, :, None].to(x_net.dtype)
     return self._head(feats, self._net_input(x_net, a), t, self.pack(hit), self._uncond(condition, x_net.shape[0], x_net.device),
                       hit=hit)
 
@@ -1983,6 +2045,7 @@ class GSDiffusionModel(nn.Module):
       t_ch = t5 = t[:, :, None, None, None]
       t_head = t
     live = hit if dead is None else hit & ~dead.to(hit.device, torch.bool)           # dead_slots unoccupied: the dead ones out
+    live = self.input_mask(live)                                                     # diffusion.fill nohit: + the filled no-hit slots
     a = live[:, :, None].to(x0.dtype)                                                # (B, L, 1, H, W): the validity mask
     x_net = self._net_input(a * ((1 - t_ch) * x0_in + t_ch * eps) + (1 - a) * eps, a)  # WT Eq. 7: invalid slots see the max noise
     drop = None
@@ -2013,6 +2076,10 @@ class GSDiffusionModel(nn.Module):
           counts[name] = m.sum()
           parts[name] = ((err * m).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
       self._x0_parts(err, a, valid, t5, parts, counts)
+      if self.fill_nohit:   # diffusion.fill nohit: the x0 loss over the hit slots alone (comparable to a run without the fill)
+        ah = hit[:, :, None].to(err.dtype)
+        counts["x0_hit"] = ah.sum()
+        parts["x0_hit"] = ((err * ah).sum() / (counts["x0_hit"].clamp_min(1) * CHANNELS)).detach()
     extra = ()
     if corrector:
       if self.split_branches:   # C's loss of D's form: every branch on its own channels, the mean over the 16 predicted channels
@@ -2087,7 +2154,7 @@ class GSDiffusionModel(nn.Module):
       feats = self._feats(image[i:i + 1])
       pack = self.pack(h)
       _, eps = self.eval_noise([seeds[i]], x0.shape, device)
-      a = h[:, :, None].to(x0.dtype)                                                 # (1, L, 1, H, W)
+      a = self.input_mask(h)[:, :, None].to(x0.dtype)                                # (1, L, 1, H, W)
       n = a.sum() * CHANNELS
       for t in ts:
         out[float(t)]["valid"][i] = a.sum()
@@ -2197,7 +2264,7 @@ class GSDiffusionModel(nn.Module):
     b, l = hit.shape[:2]
     seeds = seeds if seeds is not None else [self.eval_seed + i for i in range(b)]
     _, eps = self.eval_noise(seeds, (b, l, CHANNELS, *hit.shape[-2:]), image.device)
-    a = hit[:, :, None].to(eps.dtype)
+    a = self.input_mask(hit)[:, :, None].to(eps.dtype)
     x = eps
     ts = torch.linspace(1.0, 0.0, steps + 1, device=image.device)
     ts_l = ts[:, None].repeat(1, l)   # (steps + 1, L): every layer's t at every step
@@ -2270,7 +2337,7 @@ class GSDiffusionModel(nn.Module):
     b, l = hit.shape[:2]
     seeds = seeds if seeds is not None else [self.eval_seed + i for i in range(b)]
     _, eps = self.eval_noise(seeds, (b, l, CHANNELS, *hit.shape[-2:]), image.device)
-    a = hit[:, :, None].to(eps.dtype)
+    a = self.input_mask(hit)[:, :, None].to(eps.dtype)
     x = eps
     ts_g, ts_c = colour_schedule_ts(cs, steps, device=image.device)
     colour = torch.zeros(CHANNELS, dtype=torch.bool, device=x.device)
@@ -2332,7 +2399,7 @@ class GSDiffusionModel(nn.Module):
     feats = self._feats(image)
     seeds = seeds if seeds is not None else [self.eval_seed + i for i in range(b)]
     _, eps = self.eval_noise(seeds, (b, l, CHANNELS, *hit.shape[-2:]), image.device)
-    a = hit[:, :, None].to(eps.dtype)
+    a = self.input_mask(hit)[:, :, None].to(eps.dtype)
     pack = self.pack(hit)
     x = eps.clone()
     ts = torch.linspace(1.0, 0.0, steps + 1, device=image.device)

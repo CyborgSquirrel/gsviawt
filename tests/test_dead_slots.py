@@ -290,7 +290,7 @@ def test_fixed_targets_dataset_keeps_the_dead_threshold(monkeypatch):
   ds = types.SimpleNamespace(grid_index={}, encoding=gd.normalize_encoding(None), dead_opacity=0.01)
   seen = {}
   monkeypatch.setattr(gd, "GridTargetDataset",
-                      lambda out, gi, enc, seeded, dead_opacity: seen.setdefault("d", dead_opacity) and types.SimpleNamespace())
+                      lambda out, gi, enc, seeded, dead_opacity, fill=None: seen.setdefault("d", dead_opacity) and types.SimpleNamespace())
   inner = types.SimpleNamespace(volumes=types.SimpleNamespace(df=__import__("polars").DataFrame(
     {"mesh_id": [0], "row": [0]})), source_h5="x", features_h5="y", num_layers=2, depth_size=None, image_size=8,
     read_features=False)

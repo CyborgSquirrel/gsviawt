@@ -1,0 +1,22 @@
+# Config for compute_importance.py -- see its docstring.
+defaults:
+  - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: none
+
+grids: ???          # a packed grids file (pack_grids.py); only read
+source_h5: null     # its render file (null: the grids' own source_h5 attribute -- a path on the machine that fit them)
+out: ???            # the importance file to write (refused when it exists); diffusion.fill.masks = its directory
+prune_frac: 0.5     # the stored mask: the round(N prune_frac) least important Gaussians of each grid
+limit: null         # only the first `limit` grids, nothing written (a timing estimate)
+device: cuda
+num_workers: 8
+log_every: 200
+max_rel_err: 1.0e-3 # the identity check's tolerance (sum_i I_i vs the rendered alpha sum, per view)
+
+hydra:
+  job:
+    chdir: false
+  output_subdir: null
+  run:
+    dir: .

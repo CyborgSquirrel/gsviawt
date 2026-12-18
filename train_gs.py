@@ -68,6 +68,7 @@ from gs_dataset import (OPENGL_TO_OPENCV, WTFeatureDataset, _EmptyDataset,  # no
                         render_catalog, rotate_quats_wxyz, sample_matching_sources)
 from gs_decoder import PatchGaussianHead  # noqa: E402
 import gs_diffusion  # noqa: E402
+import gs_fill  # noqa: E402
 from module import (DSSIMLoss, Events, ProgressWandbLogger, SameDirCheckpointIO, TrainClock, _completed_steps,  # noqa: E402
                     make_scheduler, needs_clock)
 from util import collate_with_batch_size, pipe, set_mode, timed  # noqa: E402
@@ -111,6 +112,27 @@ def dead_slots(cfg):
   """cfg.diffusion.dead_slots, completed with the defaults (a config without it: off)."""
   d = OmegaConf.select(cfg, "diffusion.dead_slots", default=None)
   return gs_diffusion.normalize_dead_slots(OmegaConf.to_container(d) if d is not None else None)
+
+
+def x0_fill(cfg):
+  """cfg.diffusion.fill, completed with the defaults (a config without it: off)."""
+  f = OmegaConf.select(cfg, "diffusion.fill", default=None)
+  return gs_fill.normalize_fill(OmegaConf.to_container(f) if f is not None else None)
+
+
+def fill_batch(batch, device, nohit):
+  """diffusion.fill on the device: a batch whose items the loader left unfilled ("fill_pending": GridTargetDataset with
+  fill_in_loader False) gets its x0_raw filled here (gs_fill.fill_x0 per volume, on the half-precision x0 the loader ships ->
+  float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged."""
+  if "fill_pending" not in batch:
+    return batch
+  batch.pop("fill_pending")
+  free = batch.pop("fill_free", None)
+  hit = batch["source"]["hit"]
+  x0 = batch["x0_raw"].to(device)
+  batch["x0_raw"] = torch.stack([gs_fill.fill_x0(x0[i], hit[i].to(device), None if free is None else free[i].to(device), nohit)
+                                 for i in range(x0.shape[0])])
+  return batch
 
 
 def dead_kw(cfg, batch, device):
@@ -625,10 +647,12 @@ class GSDataModule(pl.LightningDataModule):
     if grid_index is not None:
       enc = x0_encoding(cfg)
       dead = gs_diffusion.dead_threshold(dead_slots(cfg))   # diffusion.dead_slots unoccupied: the items' "dead" masks; None: off
+      fill = x0_fill(cfg)   # diffusion.fill (gs_fill): the targets filled
       augment = cfg.diffusion.get("augment")
       self.train_ds = gs_diffusion.GridTargetDataset(
-        self.train_ds, grid_index, enc, augment=OmegaConf.to_container(augment) if augment is not None else None, dead_opacity=dead)
-      self.val_datasets = {n: gs_diffusion.GridTargetDataset(ds, grid_index, enc, seeded=True, dead_opacity=dead)
+        self.train_ds, grid_index, enc, augment=OmegaConf.to_container(augment) if augment is not None else None, dead_opacity=dead,
+        fill=fill)
+      self.val_datasets = {n: gs_diffusion.GridTargetDataset(ds, grid_index, enc, seeded=True, dead_opacity=dead, fill=fill)
                            for n, ds in self.val_datasets.items()}
       for name, spec in (d.get("extra_val_sets") or {}).items():
         # data.extra_val_sets: validation sets from other render files (eval_diffusion's extra_sets, the same builder), seeded like
@@ -637,7 +661,8 @@ class GSDataModule(pl.LightningDataModule):
           raise SystemExit(f"data.extra_val_sets.{name}: the run has a set of that name")
         if spec.get("grids_dir") is None:
           raise SystemExit(f"data.extra_val_sets.{name}: grids_dir is required (the validation losses need the fitted grids)")
-        ds = gs_diffusion.extra_dataset(name, spec, self.train_ds, enc, cfg.model.patch_size, cfg.output_dir, dead_opacity=dead)
+        ds = gs_diffusion.extra_dataset(name, spec, self.train_ds, enc, cfg.model.patch_size, cfg.output_dir, dead_opacity=dead,
+                                        fill=fill)
         ds.seed_targets = True
         self.val_datasets[name] = ds
       for name, ds in self.val_datasets.items():
@@ -646,7 +671,7 @@ class GSDataModule(pl.LightningDataModule):
       # them, also under data.catalog_transform, so a run on a few volumes sees them normalized like a run on all; data.shards: the
       # whole corpus's, each grid's moments cached in its own shard's grids dir (moments are sums: the totals are exact)
       stats_ds = self.train_ds if stats_rows == train_rows else gs_diffusion.GridTargetDataset(
-        WTFeatureDataset(features_h5, train_pool, rows=stats_rows, **kwargs), grid_index, enc, dead_opacity=dead)
+        WTFeatureDataset(features_h5, train_pool, rows=stats_rows, **kwargs), grid_index, enc, dead_opacity=dead, fill=fill)
       # (moments_cache_dir: <grids dir>/.x0_moments for grid files -- for diffusion.grids_dir the same dir as always --, <the packed
       # file's dir>/.x0_moments/<its name>/ for a packed file's grids)
       self.diffusion_stats = gs_diffusion.compute_stats(stats_ds, grid_index, gs_diffusion.moments_cache_dir)
@@ -658,7 +683,16 @@ class GSDataModule(pl.LightningDataModule):
     if not self.val_datasets:
       self.val_datasets = {"val": _EmptyDataset()}
 
+  def _fill_on_device(self):
+    """diffusion.fill: the loaders Lightning trains / validates with leave the fill to the device (GSLightningModule.
+    on_after_batch_transfer: the loader can't push-pull ~15 grids/s); the datasets read directly (previews, eval_diffusion) fill
+    themselves."""
+    for ds in [self.train_ds, *self.val_datasets.values()]:
+      if isinstance(ds, gs_diffusion.GridTargetDataset):
+        ds.fill_in_loader = False
+
   def train_dataloader(self):
+    self._fill_on_device()
     # data.repeat: an epoch is that many passes over the training volumes (each access draws its own targets, t and noise);
     # self.train_ds itself (the previews' "train" stage) is not repeated
     repeat = int(self.cfg.data.get("repeat", 1))
@@ -699,6 +733,7 @@ class GSDataModule(pl.LightningDataModule):
     self.reseed_lightning()
 
   def val_dataloader(self):
+    self._fill_on_device()
     self._val_generators = {name: torch.Generator() for name in self.val_datasets}
     self.reseed_lightning()
     return [
@@ -778,6 +813,8 @@ class GSLightningModule(pl.LightningModule):
     if diffusion_enabled(self.cfg):
       checkpoint["x0_encoding"] = x0_encoding(self.cfg)   # the x0 statistics in state_dict are this encoding's
       checkpoint["x0_dead_slots"] = dead_slots(self.cfg)   # ... and over these slots (diffusion.dead_slots)
+      if x0_fill(self.cfg)["mode"] != "off":   # ... of these filled grids (diffusion.fill; off: no key, the checkpoint as before)
+        checkpoint["x0_fill"] = x0_fill(self.cfg)
     if self.ema is not None:
       checkpoint["ema"] = self.ema.state_dict()   # chained resumes must not restart the average from the raw weights
       for name, live in self.ema.stash.items():   # saved while the average is swapped in (an EMA validation): hold the live weights
@@ -808,6 +845,12 @@ class GSLightningModule(pl.LightningModule):
         raise SystemExit(
           f"the checkpoint was trained with diffusion.dead_slots={saved_d}, this config has {now_d}: its x0 statistics and loss "
           f"masks would not match. Resume with diffusion.dead_slots.mode={saved_d['mode']} diffusion.dead_slots.opacity={saved_d['opacity']}")
+      saved_f = gs_fill.normalize_fill(checkpoint.get("x0_fill"))   # (checkpoints before it: off)
+      now_f = x0_fill(self.cfg)
+      if saved_f != now_f:
+        raise SystemExit(
+          f"the checkpoint was trained with diffusion.fill={saved_f}, this config has {now_f}: its x0 statistics, targets and loss "
+          "masks would not match. Resume with the checkpoint's diffusion.fill")
       if "state_dict" in checkpoint:   # before the EMA (which only warns)
         check_corrector_state(self.model, checkpoint["state_dict"], "the checkpoint")
     if self.ema is not None and "ema" in checkpoint:
@@ -835,6 +878,12 @@ class GSLightningModule(pl.LightningModule):
     if self.ema is not None and self._accepted_since_step:
       self.ema.update(self.model)
     self._accepted_since_step = False
+
+  def on_after_batch_transfer(self, batch, dataloader_idx):
+    """diffusion.fill: the loader's unfilled x0 filled on the device (fill_batch); any other batch unchanged."""
+    if isinstance(batch, dict) and "fill_pending" in batch:
+      return fill_batch(batch, self.device, x0_fill(self.cfg)["nohit"])
+    return batch
 
   def training_step(self, batch, batch_idx):
     if diffusion_enabled(self.cfg):
