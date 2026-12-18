@@ -485,8 +485,19 @@ diffusion:
     residual: false
     split: null                  # split_branches (mid shared | merged) only: {in_blocks, mid_blocks, out_blocks} of C (a key
                                  # null or missing: D's); null: D's layout
+  # Render conditioning (split_branches models only; not with corrector / colour_noise separate / fixed_t): at EVERY model call (the
+  # training's x_t with its per-layer t, every sampler step's current state incl. hidden_shift), the network's noisy state is decoded
+  # (the decode clamp; the valid slots only) and rendered with gsplat at the SOURCE camera (identity viewmat, the source view's
+  # K_image scaled to the input image's size, over black like the input image = RGBA alpha-blended over black), without a gradient
+  # (an input). mode render: the head gets the render's RGB + alpha; diff: (render RGB - input image, render alpha - input alpha),
+  # 4 channels either way. Embedding: the render cut into the model's patch_size^2 patches -> per branch a zero-initialized
+  # Linear(4 patch^2, split_branches.dim) ADDED to every branch token of that patch in every depth layer (next to the image
+  # features' and noisy values' input projections, before the first block): at init the model computes exactly what one without it
+  # does. off (or a config without the key): no parameter, everything bit for bit as before; checkpoints of the other mode refused.
+  render_cond:
+    mode: "off"                  # "off" | render | diff
   cond_dropout:
-    p: 0.0                     # 0 = off: nothing is drawn, the random streams and the loss exactly as without dropout
+    p: 0.0                   # 0 = off: nothing is drawn, the random streams and the loss exactly as without dropout
     "null": zeros              # zeros (the features' mean after the z-score; no parameter) | learned (a learned feature_dim
                                # vector, zero-initialized: the parameter head.null_cond exists only then)
   # Classifier-free guidance when sampling (the validations' samples, previews / orbits, eval_diffusion.py's `guidance` override):

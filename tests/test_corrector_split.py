@@ -55,7 +55,8 @@ def test_normalize_corrector_split():
 
 
 @pytest.mark.parametrize("token_drop", ["none", "empty"])
-@pytest.mark.parametrize("extra", [{}, {"corrector": {"enabled": False, "num_blocks": 7, "split": {"mid_blocks": 1}}}])
+@pytest.mark.parametrize("extra", [{}, {"corrector": {"enabled": False, "num_blocks": 7, "split": {"mid_blocks": 1}}},
+                                   {"render_cond": {"mode": "off"}}])
 def test_split_off_is_28dd842_bit_for_bit(token_drop, extra):
   ref = torch.load(os.path.join(GOLDEN, "split_off_28dd842.pt"), weights_only=False)[token_drop]
   m, _ = sg.build_split(token_drop, **extra)

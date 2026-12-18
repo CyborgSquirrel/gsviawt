@@ -62,7 +62,8 @@ def test_normalize_corrector():
 
 
 @pytest.mark.parametrize("token_drop", ["none", "empty"])
-@pytest.mark.parametrize("extra", [{}, {"corrector": {"enabled": False, "num_blocks": 7, "photom": "corrector"}}])
+@pytest.mark.parametrize("extra", [{}, {"corrector": {"enabled": False, "num_blocks": 7, "photom": "corrector"}},
+                                   {"render_cond": {"mode": "off"}}, {"render_cond": {"mode": False}}])
 def test_off_is_28dd842_bit_for_bit(token_drop, extra):
   """The golden values were computed by tests/golden/make_corrector_off_golden.py at 28dd842 (CPU)."""
   ref = torch.load(GOLDEN, weights_only=False)[token_drop]

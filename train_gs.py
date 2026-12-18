@@ -161,6 +161,31 @@ def check_corrector_state(model, state_dict, what):
                      "own config (diffusion.corrector.enabled=true)")
 
 
+def render_kw(model, batch, device):
+  """The model's render_kw (GSDiffusionModel: diffusion.render_cond's {"render_ctx": ...}, {} when off); {} for a model without one."""
+  f = getattr(model, "render_kw", None)
+  return {} if f is None else f(batch, device)
+
+
+def check_render_cond_state(model, state_dict, what, saved_mode=None):
+  """A diffusion.render_cond model must not be loaded from a state_dict without the render embedding's weights (a checkpoint trained
+  without it), nor a model without it from one with them; and a render model not from a diff checkpoint or the other way round
+  (the same parameter shapes: saved_mode, the checkpoint's own render_cond mode, when it has one). state_dict: the Lightning
+  module's (keys model.*)."""
+  has = any(k.startswith("model.head.render_w") for k in state_dict)
+  want = getattr(model, "render_cond", "off")
+  if want != "off" and not has:
+    raise SystemExit(f"{what} has no render_cond weights (model.head.render_w): it was trained without diffusion.render_cond; "
+                     f"this config has diffusion.render_cond.mode={want}")
+  if has and want == "off":
+    raise SystemExit(f"{what} has render_cond weights (model.head.render_w), this config has diffusion.render_cond off: use the "
+                     "run's own config (diffusion.render_cond.mode=render | diff)")
+  if saved_mode is not None:
+    saved = gs_diffusion.normalize_render_cond({"mode": saved_mode})["mode"]
+    if saved != want:
+      raise SystemExit(f"{what} was trained with diffusion.render_cond.mode={saved}, this config has {want}")
+
+
 def catalog_transform_keys(df, expr):
   """The (mesh_id, view_idx) keys of the catalogue rows data.catalog_transform keeps: `expr` is a Python expression evaluated with
   `df` (the catalogue dataframe, plus a row-index column CATALOG_ROW) and `pl` (polars) in scope, which must return a DataFrame of
@@ -778,6 +803,8 @@ class GSLightningModule(pl.LightningModule):
     if diffusion_enabled(self.cfg):
       checkpoint["x0_encoding"] = x0_encoding(self.cfg)   # the x0 statistics in state_dict are this encoding's
       checkpoint["x0_dead_slots"] = dead_slots(self.cfg)   # ... and over these slots (diffusion.dead_slots)
+      if getattr(getattr(self, "model", None), "render_cond", "off") != "off":   # (off: the checkpoint as before)
+        checkpoint["render_cond"] = self.model.render_cond
     if self.ema is not None:
       checkpoint["ema"] = self.ema.state_dict()   # chained resumes must not restart the average from the raw weights
       for name, live in self.ema.stash.items():   # saved while the average is swapped in (an EMA validation): hold the live weights
@@ -810,6 +837,7 @@ class GSLightningModule(pl.LightningModule):
           f"masks would not match. Resume with diffusion.dead_slots.mode={saved_d['mode']} diffusion.dead_slots.opacity={saved_d['opacity']}")
       if "state_dict" in checkpoint:   # before the EMA (which only warns)
         check_corrector_state(self.model, checkpoint["state_dict"], "the checkpoint")
+        check_render_cond_state(self.model, checkpoint["state_dict"], "the checkpoint", checkpoint.get("render_cond"))
     if self.ema is not None and "ema" in checkpoint:
       self.ema.load_state_dict(checkpoint["ema"])
       self._ema_fresh = False
@@ -858,10 +886,11 @@ class GSLightningModule(pl.LightningModule):
   def _diffusion_losses(self, batch, seeded=False):
     """(loss, parts, counts, x0_hat, t); seeded: the timesteps and noise of each volume are a function of the volume (validation).
     diffusion.corrector: a sixth element, the corrector's loss dict (GSDiffusionModel.training_loss(corrector=True))."""
-    image, hit, seeds, _ = self.model.inputs(batch, self.device)
+    image, hit, seeds, _ = self.model.inputs(batch, self.device)[:4]
     x0_in = batch.get("x0_input_raw")   # augment.slot_shuffle_target canonical (training items only): the shuffled grid, noised
     corr = {"corrector": True} if getattr(self.model, "has_corrector", False) else {}
     corr.update(dead_kw(self.cfg, batch, self.device))
+    corr.update(render_kw(self.model, batch, self.device))   # (diffusion.render_cond off: {})
     return self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds if seeded else None, return_pred=True,
                                     x0_input_raw=None if x0_in is None else x0_in.to(self.device), **corr)
 
@@ -1026,8 +1055,10 @@ class GSLightningModule(pl.LightningModule):
     k = min(int(p.volumes) - sum(int(r["n"]) for r in rows), int(batch["batch_size"]))
     if k <= 0:
       return
-    image, hit, seeds, _ = self.model.inputs(batch, self.device)
-    vals = self.model.xt_probe(image[:k], hit[:k], batch["x0_raw"][:k], seeds[:k], [float(t) for t in p.ts], float(p.gain_delta))
+    image, hit, seeds, _ = self.model.inputs(batch, self.device)[:4]
+    rkw = render_kw(self.model, batch, self.device)   # (render_cond off: {}; on: the whole batch's, xt_probe reads volume i's)
+    vals = self.model.xt_probe(image[:k], hit[:k], batch["x0_raw"][:k], seeds[:k], [float(t) for t in p.ts], float(p.gain_delta),
+                               **rkw)
     rows.append({"n": k, "vals": vals})
 
   def _log_probe(self):
@@ -1087,10 +1118,11 @@ class GSLightningModule(pl.LightningModule):
     t (t = 1: the 1-step sample, the x0 prediction from pure noise). One forward and one render for the whole batch."""
     B = batch["batch_size"]
     tv = torch.tensor([self._pop_val_t(stage) for _ in range(B)], device=self.device)   # (B,)
-    image, hit, seeds, floor = self.model.inputs(batch, self.device)
+    image, hit, seeds, floor = self.model.inputs(batch, self.device)[:4]
     L = hit.shape[1]
     x0_hat = self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds, return_pred=True,
-                                      t=tv[:, None].expand(B, L), **dead_kw(self.cfg, batch, self.device))[3]
+                                      t=tv[:, None].expand(B, L), **dead_kw(self.cfg, batch, self.device),
+                                      **render_kw(self.model, batch, self.device))[3]
     per = self._photom_per_volume(batch, prune_dead(self.cfg, batch, self.model.decode(x0_hat, floor)))
     for v in sorted(set(tv.tolist())):
       self._log_photom(stage, per, (tv == v).float(), f"loss/photom_t{v:g}")

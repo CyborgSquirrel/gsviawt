@@ -1409,7 +1409,13 @@ class SplitBranchHead(nn.Module):
 
   def __init__(self, feature_dim, num_layers, patch_size=14, dim=1024, num_blocks=9, image_dim=256, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
-               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None):
+               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None, render_cond="off"):
+    """render_cond (diffusion.render_cond.mode): not off = the head takes forward's `render` (B, 4, H, W), the render of the
+    current noisy state at the source camera (render: its RGB + alpha; diff: minus the input image's), cut into the model's
+    patch_size^2 patches (the token grid): each patch's 4 patch^2 values -> per branch its own ZERO-initialized Linear(4 patch^2,
+    dim) (render_w / render_b) -> ADDED to every branch token of that patch, in every depth layer (the input tokens, before the
+    first block: next to the image features' and the noisy values' projections). Zero-init: a fresh model computes exactly what
+    one without it does. off: no parameter (old checkpoints load)."""
     super().__init__()
     if mid not in SPLIT_MIDS:
       raise ValueError(f"mid must be one of {SPLIT_MIDS}, got {mid!r}")
@@ -1464,6 +1470,12 @@ class SplitBranchHead(nn.Module):
         self.merge = nn.Linear(k * self.dim, self.mid_dim)
         self.unmerge_w = nn.Parameter(torch.zeros(k, self.mid_dim, self.dim))
         self.unmerge_b = nn.Parameter(torch.zeros(k, self.dim))
+    if render_cond not in RENDER_COND_MODES:
+      raise ValueError(f"render_cond must be one of {RENDER_COND_MODES}, got {render_cond!r}")
+    self.render_cond = render_cond
+    if render_cond != "off":   # (built last, torch.zeros: no random draw, every other parameter's init as without it)
+      self.render_w = nn.Parameter(torch.zeros(k, RENDER_COND_CHANNELS * patch_size ** 2, self.dim))
+      self.render_b = nn.Parameter(torch.zeros(k, self.dim))
 
   def _rope_tables(self, grid, device):
     key = (grid, device)
@@ -1517,9 +1529,13 @@ class SplitBranchHead(nn.Module):
     e = _bmm(F.gelu(_bmm(self.layer_embed, self.film1_w, self.film1_b)), self.film2_w, self.film2_b)
     return e.chunk(2, dim=-1)
 
-  def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None, branches=False):
+  def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None, branches=False, render=None):
     """DiffusionHead.forward's arguments (hit: unused, accepted for the call's shape). branches: also return the branch outputs
-    (B, L, 16, H, W) (SPLIT_INDEX's channels)."""
+    (B, L, 16, H, W) (SPLIT_INDEX's channels). render (render_cond not off; needed then, refused otherwise): (B, 4, H, W), see
+    __init__."""
+    if (render is None) != (self.render_cond == "off"):
+      raise ValueError(f"SplitBranchHead: render_cond={self.render_cond} needs forward's render (and only then); got "
+                       f"{'none' if render is None else tuple(render.shape)}")
     if t.dim() != 2:
       raise ValueError(f"SplitBranchHead: t must be (B, L) (colour_noise joint), got {tuple(t.shape)}")
     b, l, p, _ = feats.shape
@@ -1538,6 +1554,15 @@ class SplitBranchHead(nn.Module):
     img = _bmm(rows_f[None].expand(self.k, -1, -1), self.in_image_w, self.in_image_b)
     noise = _bmm(rows_x.to(rows_f.dtype), self.in_noise_w, self.in_noise_b)
     x = torch.cat([img, noise], dim=-1) + self.branch_embed[:, None].to(img.dtype)          # (K, T, D)
+    if render is not None:   # render_cond: the patch's render values, the same for every depth layer's token of that patch
+      if render.shape != (b, RENDER_COND_CHANNELS, *x_net.shape[-2:]):
+        raise ValueError(f"SplitBranchHead: render must be (B, {RENDER_COND_CHANNELS}, H, W) = "
+                         f"{(b, RENDER_COND_CHANNELS, *x_net.shape[-2:])}, got {tuple(render.shape)}")
+      rp = rearrange(render, "b c (h py) (w px) -> b (h w) (c py px)", py=self.patch_size, px=self.patch_size)
+      if rp.shape[1] != p:
+        raise ValueError(f"SplitBranchHead: the render's patch grid ({rp.shape[1]}) is not the features' ({p})")
+      rows_r = rp[pack.b, pack.p].to(rows_f.dtype)                                          # (T, 4 patch^2)
+      x = x + _bmm(rows_r[None].expand(self.k, -1, -1), self.render_w, self.render_b).to(x.dtype)
 
     cos, sin = self._rope_tables(int(round(p ** 0.5)), x.device)
     cos_r, sin_r = cos[pack.p], sin[pack.p]
@@ -1572,6 +1597,46 @@ class SplitBranchHead(nn.Module):
     # the merged 14 channels: the opacity the mean of its three predictions, every other channel its one branch's
     merged = torch.cat([y[:, :, list(self._opacity_at)].mean(2, keepdim=True), y[:, :, list(self._rest_at)]], dim=2)
     return (merged, y) if branches else merged
+
+
+RENDER_COND_MODES = ("off", "render", "diff")
+RENDER_COND_CHANNELS = 4   # RGB + alpha
+
+
+def normalize_render_cond(rc):
+  """diffusion.render_cond (None, missing keys or False: off) -> {"mode"}. mode off | render | diff (YAML's bare off is False)."""
+  if rc is None or rc is False:
+    return {"mode": "off"}
+  rc = dict(rc)
+  mode = rc.pop("mode", "off")
+  mode = "off" if mode is False or mode is None else str(mode)
+  if rc:
+    raise ValueError(f"diffusion.render_cond: unknown keys {sorted(rc)}")
+  if mode not in RENDER_COND_MODES:
+    raise ValueError(f"diffusion.render_cond.mode must be one of {RENDER_COND_MODES}, got {mode!r}")
+  return {"mode": mode}
+
+
+def render_source_view(gauss, xyz_cam, live, K, size):
+  """The decoded Gaussians (decode's dict, (B, L, ., H, W)) of the slots `live` (B, L, H, W) rendered with gsplat at the SOURCE
+  camera (the grid's own camera frame: viewmat = identity, intrinsics K (B, 3, 3) at the image's resolution), size x size pixels,
+  no background (= over black, as the training's renders: train_gs.model_forward / flatten_gaussians, the means = the depth-peel
+  anchors xyz_cam (B, L, H, W, 3) + the offsets, SH degree 0) -> (B, 4, size, size) fp32: RGB (clamped to [0, 1]) and alpha. A
+  volume without a live slot renders as zeros."""
+  import gsplat
+  from train_gs import flatten_gaussians   # (lazy: train_gs imports this module)
+  b = live.shape[0]
+  out = torch.zeros(b, RENDER_COND_CHANNELS, size, size, device=live.device)
+  eye = torch.eye(4, device=live.device)[None]
+  for i, flat in enumerate(flatten_gaussians(b, gauss, xyz_cam, live)):
+    if len(flat["means"]) == 0:
+      continue
+    rgb, alpha, _ = gsplat.rasterization(
+      means=flat["means"], quats=flat["quats"], scales=flat["scales"], opacities=flat["opacities"], colors=flat["colors"],
+      viewmats=eye, Ks=K[i:i + 1].float(), width=int(size), height=int(size), sh_degree=0, render_mode="RGB", packed=True)
+    out[i, :3] = rgb[0].permute(2, 0, 1).clamp(0.0, 1.0)
+    out[i, 3:] = alpha[0].permute(2, 0, 1).clamp(0.0, 1.0)
+  return out
 
 
 COLOUR_SCHEDULE_KINDS = ("first", "power", "lead")
@@ -1685,6 +1750,8 @@ class GSDiffusionModel(nn.Module):
   colour_separate = False        # colour_noise mode separate (set in __init__)
   mask_attn = "none"             # diffusion.mask_attn.mode (set in __init__): not none = the head is given the hit mask
   split_branches = False         # diffusion.split_branches.enabled (set in __init__): the head is a SplitBranchHead
+  render_cond = "off"            # diffusion.render_cond.mode (set in __init__): not off = every head call gets the render of the state
+  render_fn = staticmethod(render_source_view)   # render_cond's renderer (tests replace it: gsplat is CUDA-only)
 
   def __init__(self, cfg, stats):
     super().__init__()
@@ -1706,6 +1773,14 @@ class GSDiffusionModel(nn.Module):
     self.backbone = hydra.utils.instantiate(cfg.model.backbone)
     split = normalize_split_branches(d.get("split_branches"))   # (configs without the key: off, the single trunk)
     self.split_branches = split["enabled"]
+    self.render_cond = normalize_render_cond(d.get("render_cond"))["mode"]   # (configs without the key: off, bit for bit)
+    if self.render_cond != "off":
+      bad = [k for k, v in (("split_branches off (the single trunk)", not self.split_branches),
+                            ("corrector", normalize_corrector(d.get("corrector"))["enabled"]),
+                            ("colour_noise separate", self.colour_separate), ("schedule.fixed_t", d.schedule.get("fixed_t") is not None))
+             if v]
+      if bad:
+        raise SystemExit(f"diffusion.render_cond.mode={self.render_cond}: only on a split_branches model, not with {bad}")
     if self.split_branches:
       bad = {k: v for k, v in (("attention", str(d.get("attention", "frame_ray_global"))), ("film", str(d.get("film", "frame"))),
                                ("readout", str(d.get("readout", "linear"))), ("mask_attn.mode", self.mask_attn),
@@ -1722,7 +1797,8 @@ class GSDiffusionModel(nn.Module):
         checkpoint_activations=bool(d.get("checkpoint_activations", False)),
         layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
         attn_pattern=split["attn_pattern"],
-        **({} if split["mid"] == "none" else {k: split[k] for k in ("mid", "in_blocks", "mid_blocks", "mid_dim", "out_blocks")}))
+        **({} if split["mid"] == "none" else {k: split[k] for k in ("mid", "in_blocks", "mid_blocks", "mid_dim", "out_blocks")}),
+        **({} if self.render_cond == "off" else {"render_cond": self.render_cond}))
     else:
       self.head = DiffusionHead(
         int(cfg.model.feature_dim), self.num_layers, patch_size=self.patch_size, dim=d.get("dim"), num_blocks=int(d.num_blocks),
@@ -1803,12 +1879,14 @@ class GSDiffusionModel(nn.Module):
       return None
     return PackIndex(token_keep(hit, self.patch_size, self.token_drop))
 
-  def _head(self, feats, x_net, t, pack, uncond=None, hit=None, head=None):
+  def _head(self, feats, x_net, t, pack, uncond=None, hit=None, head=None, render=None):
     """self.head (or `head`: the corrector), with the pack only when there is one (token_drop none: the head's call exactly as
-    before), the null-condition mask uncond (B,) only when there is one, and the hit mask (B, L, H, W) only with diffusion.mask_attn
-    on."""
+    before), the null-condition mask uncond (B,) only when there is one, the hit mask (B, L, H, W) only with diffusion.mask_attn
+    on, and render_cond's render (B, 4, H, W) only when there is one."""
     head = self.head if head is None else head
     kw = {"hit": hit} if self.mask_attn != "none" else {}
+    if render is not None:
+      kw["render"] = render
     if uncond is not None:
       return head(feats, x_net, t, pack, uncond=uncond, **kw)
     if kw:
@@ -1850,25 +1928,27 @@ class GSDiffusionModel(nn.Module):
       raise ValueError(f"condition must be True, False or a ({b},) bool tensor, got {condition.dtype} {tuple(condition.shape)}")
     return ~condition
 
-  def predict_x0(self, image, hit, x_net, t, condition=True, feats=None):
+  def predict_x0(self, image, hit, x_net, t, condition=True, feats=None, render_ctx=None):
     """The head's x0 prediction (B, L, C, H, W, normalized) for the network input x_net (B, L, C, H, W: the noisy grid, invalid
     slots already noise, as training_loss / sample build it) at timesteps t (B, L), with diffusion.token_drop's packing from hit.
     condition: True (conditional) | False (unconditional: every sample's image tokens the null) | a (B,) bool tensor (True = that
-    sample conditioned). feats: the backbone's features of image, if already computed (then image is not read)."""
+    sample conditioned). feats: the backbone's features of image, if already computed (then image is not read). render_ctx
+    (render_cond models): render_context's."""
     feats = self._feats(image) if feats is None else feats
     a = hit[:, :, None].to(x_net.dtype)
     return self._head(feats, self._net_input(x_net, a), t, self.pack(hit), self._uncond(condition, x_net.shape[0], x_net.device),
-                      hit=hit)
+                      hit=hit, render=self._render_input(x_net, a, render_ctx))
 
-  def _guided_x0(self, feats, x_net, t, pack, guidance, hit=None):
+  def _guided_x0(self, feats, x_net, t, pack, guidance, hit=None, render=None):
     """The guided x0 prediction (float) of one sampler step inside the guidance interval: x0_u + scale * (x0_c - x0_u), on
     guidance["fields"] only (the other channels: the conditional prediction). Scale 0 on all fields: the unconditional forward
     alone."""
     s, fields = guidance["scale"], guidance["fields"]
-    x_u = self._head(feats, x_net, t, pack, torch.ones(x_net.shape[0], dtype=torch.bool, device=x_net.device), hit=hit).float()
+    x_u = self._head(feats, x_net, t, pack, torch.ones(x_net.shape[0], dtype=torch.bool, device=x_net.device), hit=hit,
+                     render=render).float()
     if s == 0.0 and fields is None:
       return x_u
-    x_c = self._head(feats, x_net, t, pack, hit=hit).float()
+    x_c = self._head(feats, x_net, t, pack, hit=hit, render=render).float()
     out = x_u + s * (x_c - x_u)
     if fields is not None:
       on = torch.zeros(CHANNELS, dtype=torch.bool, device=out.device)
@@ -1878,9 +1958,81 @@ class GSDiffusionModel(nn.Module):
     return out
 
   def inputs(self, batch, device):
-    """(image, hit mask, per-volume seeds, floor context): the noise of a sample is a function of its volume (see eval_noise)."""
+    """(image, hit mask, per-volume seeds, floor context): the noise of a sample is a function of its volume (see eval_noise).
+    render_cond models: a fifth element, render_context's (forward passes it on; the callers that unpack the first four take
+    render_kw's for their own calls)."""
     seeds = [self.eval_seed + int(v) for v in batch["source_view"]]
-    return batch["image"].to(device), batch["source"]["hit"].to(device), seeds, self.floor_context(batch, device)
+    out = (batch["image"].to(device), batch["source"]["hit"].to(device), seeds, self.floor_context(batch, device))
+    return out if self.render_cond == "off" else out + (self.render_context(batch, device),)
+
+  def render_kw(self, batch, device):
+    """The keyword of training_loss / sample / xt_probe / predict_x0 for this batch: {"render_ctx": render_context's} for a
+    render_cond model, {} otherwise (the calls exactly as before)."""
+    return {} if self.render_cond == "off" else {"render_ctx": self.render_context(batch, device)}
+
+  def render_context(self, batch, device):
+    """What render_cond needs of the batch (None when off): the source camera and the input image, as the backbone gets it.
+      xyz_cam  (B, L, H, W, 3) the depth-peel anchors (the Gaussians' means are anchor + offset; camera frame of the source view,
+               whose viewmat is the identity: gs_dataset.relative_viewmats)
+      K        (B, 3, 3) the source view's image intrinsics, scaled to the input image's size S
+      size     S (the input image is S x S; the render too)
+      rgb      (B, 3, S, S) the input image itself (batch["image"]: the RGBA alpha-blended over black = premultiplied, resized to
+               S; what a gsplat render without background is comparable with)
+      alpha    (B, 1, S, S) the source view's alpha (batch["views"]["alpha"][:, 0]), bilinearly resized to S when the render is
+               at another resolution (the 504 renders: as it is)
+      floor    floor_context's"""
+    if self.render_cond == "off":
+      return None
+    image = batch["image"].to(device).float()
+    size = int(image.shape[-1])
+    if image.shape[-2] != size:
+      raise ValueError(f"render_cond: the input image must be square, got {tuple(image.shape)}")
+    alpha = batch["views"]["alpha"][:, 0].to(device).float()                        # (B, 1, h, w)
+    h, w = alpha.shape[-2:]
+    K = batch["views"]["K_image"][:, 0].to(device).float().clone()
+    K[:, 0] *= size / w
+    K[:, 1] *= size / h
+    if (h, w) != (size, size):
+      alpha = F.interpolate(alpha, size=(size, size), mode="bilinear", align_corners=False)
+    return {"xyz_cam": batch["source"]["xyz_cam"].to(device).float(), "K": K, "size": size, "rgb": image, "alpha": alpha,
+            "floor": self.floor_context(batch, device)}
+
+  @staticmethod
+  def _ctx_rows(ctx, b, idx=None):
+    """render_context's dict for a batch of b: a context of 1 volume expanded to b (eval_diffusion's K samples of one volume);
+    idx: volume idx's alone (xt_probe's one-at-a-time)."""
+    floor = ctx["floor"]
+    if idx is not None:
+      sl = lambda v: v[idx:idx + 1]
+      return {**{k: sl(ctx[k]) for k in ("xyz_cam", "K", "rgb", "alpha")}, "size": ctx["size"],
+              "floor": None if floor is None else {**floor, "anchor_z": sl(floor["anchor_z"]), "fx": sl(floor["fx"])}}
+    n = ctx["K"].shape[0]
+    if n == b:
+      return ctx
+    if n != 1:
+      raise ValueError(f"render_cond: the render context has {n} volumes, the state {b}")
+    ex = lambda v: v.expand(b, *v.shape[1:])
+    return {**{k: ex(ctx[k]) for k in ("xyz_cam", "K", "rgb", "alpha")}, "size": ctx["size"],
+            "floor": None if floor is None else {**floor, "anchor_z": ex(floor["anchor_z"]), "fx": ex(floor["fx"])}}
+
+  @torch.no_grad()
+  def _render_input(self, state, a, ctx):
+    """render_cond's head input for the noisy state (B, L, C, H, W, normalized; what the network is given: the valid slots' x_t, the
+    noise elsewhere) with the validity mask a (B, L, 1, H, W): the state decoded (decode: the decode clamp, the floor), its valid
+    slots rendered at the source camera (render_fn, render_source_view: over black, the input image's size), as an INPUT (no
+    gradient: computed without a graph, fp32, autocast off) -> (B, 4, S, S): render = RGB + alpha, diff = RGB - the input image,
+    alpha - the input alpha. None for a model without render_cond."""
+    if self.render_cond == "off":
+      return None
+    if ctx is None:
+      raise ValueError(f"diffusion.render_cond.mode={self.render_cond}: the call needs render_ctx (GSDiffusionModel.render_kw)")
+    ctx = self._ctx_rows(ctx, state.shape[0])
+    with torch.autocast(device_type=state.device.type, enabled=False):
+      gauss = self.decode(state.detach().float(), ctx["floor"])
+      out = self.render_fn(gauss, ctx["xyz_cam"], a[:, :, 0] > 0, ctx["K"], ctx["size"]).float()
+      if self.render_cond == "diff":
+        out = out - torch.cat([ctx["rgb"], ctx["alpha"]], dim=1).float()
+    return out.detach()
 
   def floor_context(self, batch, device):
     """What decode needs of the batch for scale_floor_mode add (decode_x0's floor), else None."""
@@ -1935,7 +2087,7 @@ class GSDiffusionModel(nn.Module):
     return (1 - a).expand_as(x_net).to(x_net.dtype)
 
   def training_loss(self, image, hit, x0_raw, seeds=None, return_pred=False, t=None, condition=None, x0_input_raw=None,
-                    corrector=False, dead=None):
+                    corrector=False, dead=None, render_ctx=None):
     """The masked x0 loss. Returns (loss, parts, counts): parts = per-field and per-t-bucket detached means, counts the number of valid
     slots each is a mean over (a bucket can be empty: it is not a mean then, and must not be logged). seeds: per-volume seeds
     for the timesteps and the noise (validation); None: the global random stream. return_pred: also the prediction x0_hat
@@ -1958,7 +2110,9 @@ class GSDiffusionModel(nn.Module):
     without a corrector.
     dead (diffusion.dead_slots unoccupied): (B, L, H, W) bool, hit slots treated as slots without a hit -- the network input there
     is the noise (as at the invalid slots) and they are in no loss (the x0 loss, its parts, the split form, the corrector's); the
-    token packing (and mask_attn's mask) stay the hit mask's, as when sampling. None: every hit slot, as before."""
+    token packing (and mask_attn's mask) stay the hit mask's, as when sampling. None: every hit slot, as before.
+    render_ctx (diffusion.render_cond models; render_kw's): the head also gets the render of this x_t (its valid slots: the live
+    ones) at the source camera, without a gradient (_render_input)."""
     if corrector and not self.has_corrector:
       raise ValueError("training_loss(corrector=True): the model has no corrector (diffusion.corrector.enabled)")
     feats = self._feats(image)
@@ -1984,7 +2138,9 @@ class GSDiffusionModel(nn.Module):
       t_head = t
     live = hit if dead is None else hit & ~dead.to(hit.device, torch.bool)           # dead_slots unoccupied: the dead ones out
     a = live[:, :, None].to(x0.dtype)                                                # (B, L, 1, H, W): the validity mask
-    x_net = self._net_input(a * ((1 - t_ch) * x0_in + t_ch * eps) + (1 - a) * eps, a)  # WT Eq. 7: invalid slots see the max noise
+    x_state = a * ((1 - t_ch) * x0_in + t_ch * eps) + (1 - a) * eps
+    x_net = self._net_input(x_state, a)                                               # WT Eq. 7: invalid slots see the max noise
+    render = self._render_input(x_state, a, render_ctx)                               # (render_cond off: None)
     drop = None
     if condition is None:
       if seeds is None and self.cond_dropout_p > 0:   # (p = 0: no draw, the random streams as without dropout)
@@ -1994,12 +2150,13 @@ class GSDiffusionModel(nn.Module):
       uncond = self._uncond(condition, b, x0.device)
     valid = a.sum().clamp_min(1)
     if self.split_branches:   # every branch on its own channels (each opacity on its own): the mean over the 16 predicted channels
-      x0_hat, x0_br = self.head(feats, x_net, t_head, self.pack(hit), uncond=uncond, branches=True)
+      x0_hat, x0_br = self.head(feats, x_net, t_head, self.pack(hit), uncond=uncond, branches=True,
+                                **({} if render is None else {"render": render}))
       err_br = (x0_br.float() - x0[:, :, list(SPLIT_INDEX)]).square()                 # (B, L, 16, H, W)
       loss = (err_br * a).sum() / (valid * len(SPLIT_INDEX))
       err = (x0_hat.float() - x0).square()                                            # the merged prediction's: the parts below
     else:
-      x0_hat = self._head(feats, x_net, t_head, self.pack(hit), uncond, hit=hit)
+      x0_hat = self._head(feats, x_net, t_head, self.pack(hit), uncond, hit=hit, render=render)
       err = (x0_hat.float() - x0).square()                                            # (B, L, C, H, W)
       loss = (err * a).sum() / (valid * CHANNELS)
     with torch.no_grad():
@@ -2060,7 +2217,7 @@ class GSDiffusionModel(nn.Module):
       parts[name] = ((err * in_bucket).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
 
   @torch.no_grad()
-  def xt_probe(self, image, hit, x0_raw, seeds, ts, gain_delta=0.01):
+  def xt_probe(self, image, hit, x0_raw, seeds, ts, gain_delta=0.01, render_ctx=None):
     """The x_t reliance probe (diffusion.probe): does the x0 prediction use the noisy input, or only the image? Per volume and per
     shared timestep t in ts (every layer at t, as in the sampler), from x_t = (1 - t) x0 + t eps with the volume's own seeded noise
     (eval_noise: the validation loss's; invalid slots at the noise, through _net_input, as the model always sees them):
@@ -2075,7 +2232,8 @@ class GSDiffusionModel(nn.Module):
     Returns {t: {"err_model", "err_copy", "gain", "valid"}}, each (B,) float32 on the device (valid: the volume's valid slots; a
     volume without any has NaN values). The volumes run one at a time (bounded memory, and each volume's values do not depend on
     the batch it came in); nothing draws from a global random stream. colour_noise separate: every channel at t, the model given
-    t_c = t_g = t (the sampler's power gamma=1 path; err_copy's formula stays exact)."""
+    t_c = t_g = t (the sampler's power gamma=1 path; err_copy's formula stays exact). render_ctx (render_cond models): every head
+    call gets the render of its own input state (the gain's moved one too)."""
     device = image.device
     b, l = hit.shape[:2]
     x0_all = self.normalize(x0_raw.to(device).float())                               # (B, L, C, H, W)
@@ -2084,6 +2242,7 @@ class GSDiffusionModel(nn.Module):
     fp32 = torch.autocast(device_type=device.type, enabled=False)
     for i in range(b):
       x0, h = x0_all[i:i + 1], hit[i:i + 1]
+      ctx_i = None if render_ctx is None else self._ctx_rows(render_ctx, 1, idx=i)
       feats = self._feats(image[i:i + 1])
       pack = self.pack(h)
       _, eps = self.eval_noise([seeds[i]], x0.shape, device)
@@ -2099,7 +2258,8 @@ class GSDiffusionModel(nn.Module):
         # the deterministic control (schedule.fixed_t) has no other timestep (as training_loss); its input has no x_t anyway
         t_in = torch.full((1, l), float(self.schedule.fixed_t) if self.schedule.fixed_t is not None else t, device=device)
         x_t = (1 - t) * x0 + t * eps
-        head = lambda x, f=feats: self._head(f, self._net_input(a * x + (1 - a) * eps, a), t_in, pack, hit=h).float()
+        head = lambda x, f=feats: self._head(f, self._net_input(a * x + (1 - a) * eps, a), t_in, pack, hit=h,
+                                             render=self._render_input(a * x + (1 - a) * eps, a, ctx_i)).float()
         masked_mse = lambda pred: ((pred - x0).square() * a).sum() / n
         res["err_model"][i] = masked_mse(head(x_t))
         res["err_copy"][i] = masked_mse((1 - t) / ((1 - t) ** 2 + t ** 2) * x_t)
@@ -2116,7 +2276,7 @@ class GSDiffusionModel(nn.Module):
   @torch.no_grad()
   def sample(self, image, hit, seeds=None, steps=None, project=None, floor=None, guidance=None, inject=None, t_min=0.0,
              lock=None, colour_schedule=None, hidden_shift=None, trajectory=None, hidden_shift_grid="visible",
-             visible_steps=None, corrector_k=None):
+             visible_steps=None, corrector_k=None, render_ctx=None):
     """20 Euler steps of the flow from pure noise -> the Gaussian dict. The noise of volume i is a function of seeds[i] (default:
     eval_seed + i): reproducible. Invalid slots stay at the noise. project: applied to every step's x0 prediction before it is used
     (e.g. format_projection; the last step's x0 prediction is the output).
@@ -2158,7 +2318,10 @@ class GSDiffusionModel(nn.Module):
     corrector's, x0_hat = C(x0_hat, t) (the state x_t, the per-layer t -- hidden_shift / visible_steps / lock's zeros -- and the
     noise at the invalid slots unchanged between the calls), then project and the usual Euler step use it (the trajectory hook's
     x0_hat is the corrected one; inject onestep takes the corrected one-step prediction). K = 0: the denoiser alone, exactly. Not
-    with classifier-free guidance (scale != 1)."""
+    with classifier-free guidance (scale != 1).
+    render_ctx (diffusion.render_cond models; render_kw's, a context of one volume is expanded to the batch): at EVERY step the
+    head also gets the render of the CURRENT state (the one it is given: after inject / lock, the noise at the invalid slots) at
+    the source camera (_render_input); with hidden_shift each layer at its own t, as the state is."""
     if corrector_k is None:
       corrector_k = 1 if self.has_corrector else 0
     if int(corrector_k) != corrector_k or corrector_k < 0:
@@ -2233,11 +2396,12 @@ class GSDiffusionModel(nn.Module):
       if inject is not None and inj_x0 is not None:
         x = torch.where(on, (1 - t5) * inj_x0 + t5 * eps, x)
       x_net = self._net_input(a * x + (1 - a) * eps, a)
+      render = self._render_input(a * x + (1 - a) * eps, a, render_ctx)   # (render_cond off: None)
       lo, hi = guidance["interval"]
       if guidance["scale"] != 1.0 and lo <= float(t) <= hi:
-        x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit)
+        x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit, render=render)
       else:
-        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit).float()
+        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit, render=render).float()
       for _ in range(corrector_k):   # Correction Training: K corrector calls on the raw prediction, x_t and t fixed
         x0_hat = self._correct(feats, x0_hat, eps, a, t_l, pack, hit=hit).float()
       if project is not None:
@@ -2325,8 +2489,8 @@ class GSDiffusionModel(nn.Module):
     over `steps` Euler steps. While a group is denoised, the earlier groups are held at their finished (normalized) state and given at
     t = 0, the later groups stay at the sampler's pure noise and are given at t = 1. Same noise (seeds) as sample(). Returns the
     Gaussian dict of the final state. Not for a diffusion.corrector model (no corrector_k here)."""
-    if self.has_corrector:
-      raise ValueError("sample_staged: not implemented for a diffusion.corrector model")
+    if self.has_corrector or self.render_cond != "off":
+      raise ValueError("sample_staged: not implemented for a diffusion.corrector / render_cond model")
     b, l = hit.shape[:2]
     steps = steps or self.steps
     feats = self._feats(image)
@@ -2358,7 +2522,9 @@ class GSDiffusionModel(nn.Module):
     return decode_x0(x0.float(), self.x0_mean, self.x0_std, self.x0_lo, self.x0_hi, clamp=self.decode_clamp, floor=floor)
 
   def forward(self, inputs):
-    image, hit, seeds, floor = inputs
+    image, hit, seeds, floor, *rc = inputs   # (render_cond: inputs' fifth element, the render context)
+    if rc:
+      return self.sample(image, hit, seeds, floor=floor, render_ctx=rc[0])
     return self.sample(image, hit, seeds, floor=floor)
 
 

@@ -301,6 +301,7 @@ class TrajectoryRecorder:
 def load_checkpoint(module, path):
   ckpt = torch.load(path, map_location="cpu", weights_only=False)
   train_gs.check_corrector_state(module.model, ckpt["state_dict"], path)   # (a clear message before the generic mismatch below)
+  train_gs.check_render_cond_state(module.model, ckpt["state_dict"], path, ckpt.get("render_cond"))
   missing, unexpected = module.load_state_dict(ckpt["state_dict"], strict=False)
   if missing or unexpected:
     raise SystemExit(f"{path}: state_dict mismatch: missing {missing[:5]}, unexpected {unexpected[:5]}")
@@ -464,7 +465,8 @@ def main(cfg):
             if gt_depth.shape[-2:] != gt.shape[-2:]:
               gt_depth = None                                # the depth peel is at another resolution than the images
             angle = view_angles(batch, views)
-            image, hit, _, floor = model.inputs(batch, device)
+            image, hit, _, floor = model.inputs(batch, device)[:4]
+            rkw = model.render_kw(batch, device)   # (diffusion.render_cond off: {}, the sampler calls as before)
             project = None
             if cfg.get("project_format"):   # the sampler's intermediate x0 predictions put into the training grids' format
               enc = train_gs.x0_encoding(run)
@@ -481,7 +483,7 @@ def main(cfg):
               once["fit"] = M(render(model, batch, fit_g, views, device))
             if "onestep" not in skip:
               once["onestep"] = M(render(model, batch, oracle(model.sample(image, hit, seeds=seeds[:1], steps=1, project=project,
-                                                                           floor=floor, **ck), batch), views, device))
+                                                                           floor=floor, **ck, **rkw), batch), views, device))
             key = {"checkpoint": ckpt_path, "weights": weights, "set": set_name, "volume": i,
                    "mesh": int(item["mesh_index"]), "source_view": int(item["source_view"])}
             if kid_on:   # the GT's features (the same in every run: cached per render file and view)
@@ -513,7 +515,7 @@ def main(cfg):
                                  **({"hidden_shift_grid": cfg.hidden_shift_grid} if cfg.get("hidden_shift_grid") else {}),
                                  **({"visible_steps": int(cfg.visible_steps)} if cfg.get("visible_steps") is not None else {}),
                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}),
-                                 **({"trajectory": rec} if rec is not None else {}), **ck)
+                                 **({"trajectory": rec} if rec is not None else {}), **ck, **rkw)
                 if rec is not None:
                   tdir = os.path.join(outs[out_key], "trajectory")
                   rec.save(os.path.join(tdir, f"{set_name}_{i}.npz"), traj_dtype,
@@ -550,7 +552,8 @@ def main(cfg):
               if lock is not None:   # plain_swap: the plain sample (no lock, same noise) with the locked layers swapped to the ground truth
                 gp = model.sample(image.expand(K, *image.shape[1:]), hit.expand(K, *hit.shape[1:]), seeds=seeds, steps=steps,
                                   project=project, floor=floor, inject=inject, t_min=float(cfg.get("sampler_t_min", 0.0)),
-                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}), **ck)
+                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}), **ck,
+                                  **rkw)
                 gt_g = model.decode(lock[0], floor)
                 gp = {name: v[:1].clone() for name, v in gp.items()}
                 for name in gp:
