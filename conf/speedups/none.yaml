@@ -1,0 +1,18 @@
+# Training-loop speed-ups (bla/speedups/PLAN.md, items 1-7), one switch each. This file is the default (`speedups: none` in
+# train_gs.yaml's defaults): every switch at the behaviour of the code before them. speedups=all (all.yaml) turns all seven on;
+# single ones as usual, e.g. speedups.fused_adamw=true. Configs saved before this group existed have no `speedups` key: the
+# code reads each switch with these defaults.
+fused_adamw: false     # 1  the optimizer (cfg.optim, an AdamW/Adam partial) built with fused=True; gradient clipping then done by
+                       #    GSLightningModule.configure_gradient_clipping (Lightning refuses a fused optimizer + clipping under
+                       #    bf16-mixed although there is no scaler); a resumed run is re-set to this choice after the restore
+batched_photom: false  # 2  the training's rendering loss (diffusion.photom): only the hit slots of x0_hat gathered and decoded, ONE
+                       #    gsplat call (packed=False) for the whole batch, no torch.utils.checkpoint around it; validations unchanged
+checkpoint_mid: true   # 3  false: the middle blocks of a split_branches head (mid shared | merged) are never activation-checkpointed
+                       #    (the branch blocks keep diffusion.checkpoint_activations); true: they follow checkpoint_activations
+foreach_ema: false     # 4  EMAWeights.update as two foreach ops over all tensors (bit-identical to the per-tensor loop)
+clock_sync: step       # 5  TrainClock: step = torch.cuda.synchronize at every batch end | events = no sync: CUDA events, each
+                       #    batch's interval from its start to its GPU work's end, overlaps counted once (module.TrainClock)
+fast_loss_parts: false # 6  the x0 loss and its logged parts from per-(volume, layer, channel) sums (gradients bit-identical, the
+                       #    loss value to rounding); one host sync for all the parts' counts
+sparse_x0: false       # 7  the training loader ships x0 as its valid rows (N, 14) fp16 (custom collate), scattered into the dense
+                       #    x0_raw on the GPU (on_after_batch_transfer): the same values; validation loaders stay dense

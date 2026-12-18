@@ -47,6 +47,7 @@ import logging
 import math
 import os
 import sys
+import typing
 
 import gsplat
 import h5py
@@ -105,6 +106,16 @@ def x0_encoding(cfg):
   """cfg.diffusion.scale_encoding, completed with the defaults of a config without it (sort off, no floor: runs before it existed)."""
   enc = OmegaConf.select(cfg, "diffusion.scale_encoding", default=None)
   return gs_diffusion.normalize_encoding(OmegaConf.to_container(enc) if enc is not None else None)
+
+
+SPEEDUP_DEFAULTS = {"fused_adamw": False, "batched_photom": False, "checkpoint_mid": True, "foreach_ema": False, "clock_sync": "step",
+                    "fast_loss_parts": False, "sparse_x0": False}   # = conf/speedups/none.yaml
+
+
+def speedup(cfg, name):
+  """cfg.speedups.<name> (bla/speedups/PLAN.md items 1-7, conf/speedups/); a config without it (saved before the group existed, a
+  test's) has the default of conf/speedups/none.yaml: the code as before."""
+  return OmegaConf.select(cfg, f"speedups.{name}", default=SPEEDUP_DEFAULTS[name])
 
 
 def diffusion_enabled(cfg):
@@ -358,6 +369,51 @@ def model_forward(
     out["alpha"] = pred_alpha
 
   return out
+
+
+class PhotomX0(typing.NamedTuple):
+  """The diffusion model's x0 prediction (B, L, C, H, W, normalized) handed to GSLightningModule._photom_per_volume in place of a
+  decoded Gaussian dict: speedups.batched_photom renders it with render_x0_batched."""
+  x0_hat: torch.Tensor
+
+
+def render_x0_batched(model, batch, x0_hat, rvi, device):
+  """speedups.batched_photom: the views rvi of every batch item rendered from the x0 prediction x0_hat (B, L, C, H, W, normalized)
+  -> rgb (B, len(rvi), 3, H, W) clamped to [0, 1], what model_forward(need_render=True, gauss=model.decode(x0_hat)) returns as "rgb".
+  Only the hit slots are gathered (B, Nmax rows, in each item's (l, h, w) order: flatten_gaussians' Gaussians in its order) and
+  decoded (decode_x0 is per slot: the same values as the dense decode's), then ONE gsplat call over the batch, packed=False (gsplat
+  1.5.3 renders every item after the first wrong with packed=True batched), the padding rows zero (no gradient) at opacity 0, and no
+  activation checkpoint around it."""
+  hit = batch["source"]["hit"].to(device)
+  B, L, H, W = hit.shape
+  flat = hit.reshape(B, -1)
+  counts = flat.sum(1)
+  nz = flat.nonzero()                                                                # (M, 2): (item, slot), row-major
+  nmax = int(counts.max()) if B else 0
+  pos = torch.arange(nz.shape[0], device=device) - (torch.cumsum(counts, 0) - counts)[nz[:, 0]]
+  slot = torch.zeros(B, nmax, dtype=torch.long, device=device)
+  live = torch.zeros(B, nmax, dtype=torch.bool, device=device)
+  slot[nz[:, 0], pos] = nz[:, 1]
+  live[nz[:, 0], pos] = True
+  bi = torch.arange(B, device=device)[:, None].expand(B, nmax)
+  li, yi, xi = slot // (H * W), (slot // W) % H, slot % W
+  rows = torch.where(live[..., None], x0_hat[bi, li, :, yi, xi].float(), 0.0)       # (B, Nmax, C)
+  floor = model.floor_context(batch, device)
+  if floor is not None:
+    floor = {**floor, "anchor_z": floor["anchor_z"][bi, li, yi, xi][:, None, :, None]}
+  g = gs_diffusion.decode_x0(rows.transpose(1, 2)[:, None, :, :, None], model.x0_mean, model.x0_std, model.x0_lo, model.x0_hi,
+                             clamp=model.decode_clamp, floor=floor)
+  g = {k: v[:, 0, :, :, 0].transpose(1, 2) for k, v in g.items()}                 # (B, Nmax, c)
+  if "sh_rest" in g:
+    raise ValueError("speedups.batched_photom: only max_sh_degree 0 (the diffusion decode has no sh_rest)")
+  xyz = batch["source"]["xyz_cam"].to(device)[bi, li, yi, xi]                       # (B, Nmax, 3), NaN only at the padding
+  means = torch.where(live[..., None], xyz + g["offset"], 0.0)
+  ih, iw = batch["views"]["rgb"].shape[-2:]
+  rgb, _, _ = gsplat.rasterization(
+    means=means, quats=g["rotation"], scales=g["scale"], opacities=g["opacity"][..., 0] * live.to(g["opacity"].dtype),
+    colors=g["sh_dc"][:, :, None], viewmats=batch["views"]["viewmat"][:, rvi].to(device), Ks=batch["views"]["K_image"][:, rvi].to(device),
+    width=int(iw), height=int(ih), sh_degree=model.max_sh_degree, render_mode="RGB", packed=False)
+  return rearrange(rgb, "b v h w c -> b v c h w").clamp(0.0, 1.0)
 
 
 def flatten_gaussians(b, gauss, xyz_cam, hit):
@@ -635,10 +691,13 @@ class GSDataModule(pl.LightningDataModule):
     # data.repeat: an epoch is that many passes over the training volumes (each access draws its own targets, t and noise);
     # self.train_ds itself (the previews' "train" stage) is not repeated
     repeat = int(self.cfg.data.get("repeat", 1))
+    ds, collate = self.train_ds, collate_with_batch_size
+    if speedup(self.cfg, "sparse_x0") and diffusion_enabled(self.cfg):   # x0 as its valid rows; GSLightningModule scatters them
+      ds, collate = gs_diffusion.SparseX0Dataset(ds), gs_diffusion.collate_sparse_x0
     return DataLoader(
-      self.train_ds if repeat == 1 else ConcatDataset([self.train_ds] * repeat),
+      ds if repeat == 1 else ConcatDataset([ds] * repeat),
       shuffle=True,
-      collate_fn=collate_with_batch_size,
+      collate_fn=collate,
       **OmegaConf.to_container(self.cfg.loader, resolve=True),
     )
 
@@ -703,7 +762,7 @@ class GSLightningModule(pl.LightningModule):
     with timed("build_model"):
       if diffusion_enabled(cfg):
         self.model = gs_diffusion.GSDiffusionModel(cfg, diffusion_stats)
-        self.ema = gs_diffusion.EMAWeights(self.model, cfg.diffusion.ema.decay)
+        self.ema = gs_diffusion.EMAWeights(self.model, cfg.diffusion.ema.decay, foreach=speedup(cfg, "foreach_ema"))
         spike = cfg.diffusion.spike_skip
         self.spike_skip = gs_diffusion.SpikeSkip(spike.factor, spike.decay, spike.warmup_steps)
       else:
@@ -734,7 +793,8 @@ class GSLightningModule(pl.LightningModule):
         {"params": [*self.model.head.parameters(), *(self.model.corrector.parameters() if corrector else ())]},
         *({"params": [p for p in module.parameters() if p.requires_grad], **groups[name]} for name, module in modules.items()),
       ]
-    out["optimizer"] = hydra.utils.instantiate(self.cfg.optim)(params)
+    fused = {"fused": True} if speedup(self.cfg, "fused_adamw") else {}   # speedups.fused_adamw (see configure_gradient_clipping)
+    out["optimizer"] = hydra.utils.instantiate(self.cfg.optim)(params, **fused)
     if OmegaConf.select(self.cfg, "sched") is not None:
       out["lr_scheduler"] = {
         "scheduler": make_scheduler(hydra.utils.instantiate(self.cfg.sched), out["optimizer"], self.clock),
@@ -788,9 +848,63 @@ class GSLightningModule(pl.LightningModule):
         "diffusion.spike_skip skips a step by returning None from training_step, which Lightning does not support with "
         f"world_size > 1 (here {self.trainer.world_size}): set diffusion.spike_skip.factor=null")
 
+  def on_after_batch_transfer(self, batch, dataloader_idx):
+    """speedups.sparse_x0: the training batch's x0 rows scattered into the dense x0_raw, on the device; other batches unchanged."""
+    if isinstance(batch, dict) and "x0_rows" in batch:
+      batch = gs_diffusion.scatter_x0_rows(batch)
+    return batch
+
+  def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+    """speedups.fused_adamw: Lightning's own clipping (LightningModule.clip_gradients -> the precision plugin's clip_gradients:
+    clip_grad_norm_ / clip_grad_value_ over the optimizer's parameters, the same call) without MixedPrecision's refusal of a fused
+    optimizer, which is about gradients a GradScaler would leave scaled: bf16-mixed (and fp32) has none. With a scaler (16-mixed) it
+    still refuses. Without the speed-up: Lightning's, unchanged."""
+    if not speedup(self.cfg, "fused_adamw"):
+      return super().configure_gradient_clipping(optimizer, gradient_clip_val, gradient_clip_algorithm)
+    from lightning.pytorch.plugins.precision import Precision
+    from lightning.pytorch.utilities import GradClipAlgorithmType
+    plugin = self.trainer.precision_plugin
+    if getattr(plugin, "scaler", None) is not None:
+      raise RuntimeError("speedups.fused_adamw with gradient clipping needs a precision without a GradScaler (bf16-mixed, 32)")
+    clip_val = gradient_clip_val if gradient_clip_val is not None else (self.trainer.gradient_clip_val or 0.0)
+    algorithm = GradClipAlgorithmType((gradient_clip_algorithm or self.trainer.gradient_clip_algorithm or "norm").lower())
+    Precision.clip_gradients(plugin, optimizer, clip_val, algorithm)
+
+  def _set_fused(self):
+    """speedups.fused_adamw after Lightning restored the optimizer from a checkpoint: torch's load_state_dict takes the SAVED param
+    groups' fused / foreach (a foreach checkpoint resumed fused would silently step foreach again, and a fused one resumed without the
+    speed-up stay fused), so every group is set to this run's choice, and each parameter's "step" put where that implementation
+    keeps it (fused: the parameter's device; foreach / for-loop without capturable: the CPU -- Lightning leaves "step" where the load
+    put it)."""
+    fused = bool(speedup(self.cfg, "fused_adamw"))
+    for opt in self.trainer.optimizers:
+      if not isinstance(opt, (torch.optim.AdamW, torch.optim.Adam)):
+        if fused:
+          raise ValueError(f"speedups.fused_adamw: the optimizer must be torch.optim.AdamW / Adam, got {type(opt).__name__}")
+        continue
+      for group in opt.param_groups:
+        if fused:
+          group["fused"], group["foreach"] = True, None
+        elif group.get("fused"):
+          group["fused"] = None
+        for p in group["params"]:
+          state = opt.state.get(p)
+          if state and torch.is_tensor(state.get("step")):
+            if fused:
+              state["step"] = state["step"].to(p.device, torch.float32)
+            elif not group.get("capturable"):
+              state["step"] = state["step"].to("cpu")
+      if fused:
+        steps = sorted({str(s["step"].device) for s in opt.state.values() if torch.is_tensor(s.get("step"))})
+        log.info("speedups.fused_adamw: %s param groups fused=%s, foreach=%s, state step on %s (%d restored states)",
+                 type(opt).__name__, [g["fused"] for g in opt.param_groups], [g["foreach"] for g in opt.param_groups],
+                 steps or "-", len(opt.state))
+
   def on_train_start(self):
+    self._set_fused()
     if self.ema is not None and self._ema_fresh:
-      self.ema = gs_diffusion.EMAWeights(self.model, self.cfg.diffusion.ema.decay)   # from the weights training starts with
+      self.ema = gs_diffusion.EMAWeights(self.model, self.cfg.diffusion.ema.decay,   # from the weights training starts with
+                                         foreach=speedup(self.cfg, "foreach_ema"))
 
   def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure=None):
     super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)   # the closure runs training_step + backward
@@ -852,7 +966,10 @@ class GSLightningModule(pl.LightningModule):
     tv = {"max": lambda: t.amax(dim=1), "mean": lambda: t.mean(dim=1), "layer0": lambda: t[:, 0]}[reduce]()   # (B,)
     keep = ((tv >= float(lo)) & (tv <= float(hi))).float()
     log(stage, f"{key}_frac", keep.mean(), batch["batch_size"])
-    gauss = self.model.decode(x0_hat, self.model.floor_context(batch, self.device))
+    if stage == "train" and speedup(self.cfg, "batched_photom"):   # decoded and rendered in _photom_per_volume (render_x0_batched)
+      gauss = PhotomX0(x0_hat)
+    else:
+      gauss = self.model.decode(x0_hat, self.model.floor_context(batch, self.device))
     if cond_drop is None:
       return self._render_photom(stage, batch, gauss, keep, key, log)
     if keep.sum() == 0:
@@ -876,8 +993,11 @@ class GSLightningModule(pl.LightningModule):
     cfg, device, B = self.cfg, self.device, batch["batch_size"]
     V = batch["views"]["rgb"].shape[1]
     rvi = ([0] if "source" in cfg.loss.photom["for"] else []) + (list(range(1, V)) if "target" in cfg.loss.photom["for"] else [])
-    pred = model_forward(self.model, batch, need_render=True, render_view_idx=rvi, gauss=gauss, device=device)
-    pred_rgb = pred["rgb"]                                                              # (B, RV, 3, H, W)
+    if isinstance(gauss, PhotomX0):   # speedups.batched_photom
+      pred_rgb = render_x0_batched(self.model, batch, gauss.x0_hat, rvi, device)
+    else:
+      pred = model_forward(self.model, batch, need_render=True, render_view_idx=rvi, gauss=gauss, device=device)
+      pred_rgb = pred["rgb"]                                                            # (B, RV, 3, H, W)
     gt_rgb = premultiplied(batch["views"], rvi).to(device)
     per = {}
     if cfg.loss.photom.l1_weight > 0:
@@ -896,15 +1016,22 @@ class GSLightningModule(pl.LightningModule):
     if n == 0:
       return torch.zeros((), device=self.device)
     loss = (keep * per["total"]).sum() / n
+    count = (lambda n=int(n): n) if speedup(self.cfg, "fast_loss_parts") else (lambda: int(n))   # (fast: one host sync)
     for name, v in per.items():
       if name != "total":
-        log(stage, f"{key}_{name}", ((keep * v).sum() / n).detach(), int(n))
-    log(stage, key, loss.detach(), int(n))
+        log(stage, f"{key}_{name}", ((keep * v).sum() / n).detach(), count())
+    log(stage, key, loss.detach(), count())
     return loss
 
   def _log_parts(self, stage, prefix, parts, counts):
     """Per-field / per-t-bucket losses, each weighted by its number of valid slots (epoch means are then slot means); a bucket
-    that no slot fell in is not a mean of anything and is not logged."""
+    that no slot fell in is not a mean of anything and is not logged. speedups.fast_loss_parts: every count read in ONE host sync."""
+    if speedup(self.cfg, "fast_loss_parts") and parts:
+      ns = torch.stack([torch.as_tensor(counts[name], dtype=torch.float32, device=self.device).reshape(()) for name in parts]).tolist()
+      for (name, v), n in zip(parts.items(), ns):
+        if int(n):
+          self._log_metric(stage, f"{prefix}/{name}", v, int(n))
+      return
     for name, v in parts.items():
       n = int(counts[name])
       if n:
@@ -1384,7 +1511,7 @@ def main(cfg: DictConfig) -> None:
   specs = [OmegaConf.select(cb, "trigger_event") for cb in cfg.callbacks.values() if cb is not None] + list(cfg.events.values())
   seconds_cadence = any(isinstance(spec, DictConfig) and spec.get("every_n_seconds") is not None for spec in specs)
   if cfg.max_seconds is not None or seconds_cadence:   # no max_seconds: the clock only counts
-    clock = TrainClock(max_seconds=cfg.max_seconds)
+    clock = TrainClock(max_seconds=cfg.max_seconds, sync=speedup(cfg, "clock_sync"))
   model.clock = clock
 
   logger = False
