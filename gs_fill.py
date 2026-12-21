@@ -35,6 +35,7 @@ import h5py
 import numpy as np
 import torch
 import torch.nn.functional as F
+import torch.utils.data
 
 import grid_io
 
@@ -322,15 +323,25 @@ def free_dense(grid, fill, ref=None):
   return None if free is None else dense_mask(grid, free)
 
 
+def fill_device(method):
+  """Where apply_fill fills: method nearest on the GPU when this is a main process with CUDA (eval_diffusion, previews; the eager CPU
+  jump flooding takes ~10 s a grid) -- the same integer arithmetic and copies, so the same result as on the CPU (GSVIAWT_FILL_CPU=1:
+  the CPU anyway); everything else (and DataLoader workers) on the CPU."""
+  if method != "nearest" or os.environ.get("GSVIAWT_FILL_CPU") == "1" or torch.utils.data.get_worker_info() is not None:
+    return torch.device("cpu")
+  return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+
+
 def apply_fill(x0, grid, hit, fill, ref=None, align=True):
-  """encode_grid's raw x0 (C, L, H, W) float32 numpy of `grid` -> the filled x0 (float32 numpy, on the CPU; fill off: x0 itself).
-  hit (L, H, W) bool. align: quat_align(the encoding)."""
+  """encode_grid's raw x0 (C, L, H, W) float32 numpy of `grid` -> the filled x0 (float32 numpy; fill off: x0 itself). hit (L, H, W)
+  bool. align: quat_align(the encoding). Filled on fill_device(method)."""
   f = normalize_fill(fill)
   if f["mode"] == "off":
     return x0
   free = free_dense(grid, f, ref)
-  return fill_x0(torch.from_numpy(np.asarray(x0)), torch.as_tensor(np.asarray(hit, bool)),
-                 None if free is None else torch.from_numpy(free), f["nohit"], method=f["method"], align=align).numpy()
+  dev = fill_device(f["method"])
+  return fill_x0(torch.from_numpy(np.asarray(x0)).to(dev), torch.as_tensor(np.asarray(hit, bool)),
+                 None if free is None else torch.from_numpy(free), f["nohit"], method=f["method"], align=align).cpu().numpy()
 
 
 # ---------------------------------------------------------------------------------------------------------- importance files

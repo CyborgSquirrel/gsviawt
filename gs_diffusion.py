@@ -801,11 +801,51 @@ def _moments_entry(grid, cache_dir):
   return os.path.join(cache_dir, name), stamp
 
 
-def _grid_moments(dataset, i, path, cache_dir):
+def _moments_of(x0, hit):
+  """(sum, sum of squares, count, min, max) of x0 (CHANNELS, L, H, W) over hit (L, H, W) bool tensor, float64."""
+  x = torch.as_tensor(x0)[:, hit].double()   # (CHANNELS, valid slots), full precision
+  if x.shape[1]:
+    return (x.sum(1).numpy(), x.square().sum(1).numpy(), x.shape[1], x.amin(1).numpy(), x.amax(1).numpy())
+  # a grid without a Gaussian: no moments (compute_stats raises when no grid has any)
+  return (np.zeros(CHANNELS), np.zeros(CHANNELS), 0, np.full(CHANNELS, np.inf), np.full(CHANNELS, -np.inf))
+
+
+def _save_moments(cache, stamp, moments):
+  if cache:
+    try:
+      os.makedirs(os.path.dirname(cache), exist_ok=True)
+      # atomic: written to a temporary name of this process, then renamed over the cache (runs started together on a fresh grids
+      # dir compute the same files at the same time; a reader never sees a partial one)
+      tmp = f"{cache}.{os.getpid()}.tmp.npz"
+      np.savez(tmp, stamp=stamp, s=moments[0], s2=moments[1], n=moments[2], lo=moments[3], hi=moments[4])
+      os.replace(tmp, cache)
+    except OSError:
+      pass   # a read-only grids dir: just recompute next time
+
+
+def finish_moments(p, device):
+  """A deferred _grid_moments (defer=True: diffusion.fill method nearest with free slots, from a DataLoader worker) finished in
+  this process on `device`: the grid's dense x0 from its rows, the free pass filled (gs_fill.fill_x0, as apply_fill does), the
+  moments over the hit slots, cached. -> the moments (the same numbers as _grid_moments without defer)."""
+  li, yi, xi = (torch.from_numpy(np.asarray(a)) for a in p["idx"])
+  x0 = torch.zeros((CHANNELS,) + tuple(p["shape"]), dtype=torch.float32)
+  x0[:, li, yi, xi] = torch.as_tensor(p["rows"]).T
+  hit = torch.zeros(tuple(p["shape"]), dtype=torch.bool)
+  hit[li, yi, xi] = True
+  free = torch.zeros_like(hit)
+  free[li, yi, xi] = torch.as_tensor(p["free_rows"])
+  x0 = gs_fill.fill_x0(x0.to(device), hit, free, nohit=False, method=p["method"], align=p["align"]).cpu()
+  moments = _moments_of(x0, hit)
+  _save_moments(p["cache"], p["stamp"], moments)
+  return moments
+
+
+def _grid_moments(dataset, i, path, cache_dir, defer=False):
   """(sum, sum of squares, count, min, max) of the x0 channels over the valid slots of volume i; cached per grid (a grid file:
   its size + mtime; a packed file's grid: the packed file's, _moments_entry) and per encoding (dataset.encoding: its own
   subdirectory of cache_dir). cache_dir may be a function of the grid (moments_cache_dir: each grid's own grids dir / packed file's
-  dir)."""
+  dir). defer (diffusion.fill method nearest with free slots, in a DataLoader worker): an uncached grid comes back as the dict
+  finish_moments completes on the GPU (its hit rows, slots, free rows: the fill is not done here)."""
   if callable(cache_dir):
     cache_dir = cache_dir(path)
   if cache_dir and stats_tag(dataset):   # (the encoding's tag, + the dead slots' when they are left out)
@@ -823,41 +863,35 @@ def _grid_moments(dataset, i, path, cache_dir):
   hit = item["source"]["hit"]
   if getattr(dataset, "dead_opacity", None) is not None:   # diffusion.dead_slots unoccupied: the dead slots are not valid ones here
     hit = hit & ~torch.from_numpy(dead_mask(grid, dataset.dead_opacity))
+  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  if defer and fill["mode"] == "on" and fill["free"] != "none" and getattr(dataset, "dead_opacity", None) is None:
+    if not torch.equal(hit, torch.from_numpy(grid.valid)):
+      raise ValueError("the grid's layer_valid disagrees with the point cloud's hit mask")
+    rows = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), rows=True,
+                       rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
+    return {"rows": rows, "idx": grid.idx, "shape": grid.valid.shape, "free_rows": gs_fill.free_rows(grid, fill, path),
+            "method": fill["method"], "align": gs_fill.quat_align(dataset.encoding), "cache": cache, "stamp": stamp}
   x0 = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])),
                    rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
-  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
   if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill: the freed hit slots' values (nohit alone: no hit slot changes)
     x0 = gs_fill.apply_fill(x0, grid, hit.numpy(), {**fill, "nohit": False}, path, align=gs_fill.quat_align(dataset.encoding))
-  x = torch.from_numpy(x0)[:, hit].double()   # (CHANNELS, valid slots), full precision
-  if x.shape[1]:
-    moments = (x.sum(1).numpy(), x.square().sum(1).numpy(), x.shape[1], x.amin(1).numpy(), x.amax(1).numpy())
-  else:   # a grid without a Gaussian: no moments (compute_stats raises when no grid has any)
-    moments = (np.zeros(CHANNELS), np.zeros(CHANNELS), 0, np.full(CHANNELS, np.inf), np.full(CHANNELS, -np.inf))
-  if cache:
-    try:
-      os.makedirs(os.path.dirname(cache), exist_ok=True)
-      # atomic: written to a temporary name of this process, then renamed over the cache (runs started together on a fresh grids
-      # dir compute the same files at the same time; a reader never sees a partial one)
-      tmp = f"{cache}.{os.getpid()}.tmp.npz"
-      np.savez(tmp, stamp=stamp, s=moments[0], s2=moments[1], n=moments[2], lo=moments[3], hi=moments[4])
-      os.replace(tmp, cache)
-    except OSError:
-      pass   # a read-only grids dir: just recompute next time
+  moments = _moments_of(torch.from_numpy(x0), hit)
+  _save_moments(cache, stamp, moments)
   return moments
 
 
 class _MomentsJobs(Dataset):
   """compute_stats's per-grid moments as a dataset (in order: the totals are the sequential loop's)."""
 
-  def __init__(self, dataset, grid_index, cache_dir):
-    self.dataset, self.grid_index, self.cache_dir = dataset, grid_index, cache_dir
+  def __init__(self, dataset, grid_index, cache_dir, defer=False):
+    self.dataset, self.grid_index, self.cache_dir, self.defer = dataset, grid_index, cache_dir, defer
 
   def __len__(self):
     return len(self.dataset)
 
   def __getitem__(self, i):
     torch.set_num_threads(1)
-    return _grid_moments(self.dataset, i, self.grid_index[int(self.dataset.volumes.df["view_idx"][i])], self.cache_dir)
+    return _grid_moments(self.dataset, i, self.grid_index[int(self.dataset.volumes.df["view_idx"][i])], self.cache_dir, self.defer)
 
 
 def compute_stats(dataset, grid_index, cache_dir=None):
@@ -873,15 +907,21 @@ def compute_stats(dataset, grid_index, cache_dir=None):
   hi = np.full(CHANNELS, -np.inf)
   count = 0
   fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  # diffusion.fill method nearest with free slots: the workers encode, this process fills on the GPU (finish_moments; the CPU jump
+  # flooding takes ~10 s a grid)
+  defer = (fill["mode"] == "on" and fill["method"] == "nearest" and fill["free"] != "none" and torch.cuda.is_available()
+           and os.environ.get("GSVIAWT_FILL_CPU") != "1")
+  dev = torch.device("cuda") if defer else None
   if fill["mode"] == "on":   # diffusion.fill: its own (uncached at first) moments, a fill per grid with free slots -- in parallel
-    moments = _MomentsJobs(dataset, grid_index, cache_dir)
+    moments = _MomentsJobs(dataset, grid_index, cache_dir, defer)
     workers = min(16, os.cpu_count() or 1)
     it = iter(torch.utils.data.DataLoader(moments, batch_size=None, num_workers=workers, collate_fn=lambda m: m,
                                           prefetch_factor=4 if workers else None, persistent_workers=False))
   else:
     it = (_grid_moments(dataset, i, grid_index[int(dataset.volumes.df["view_idx"][i])], cache_dir) for i in range(len(dataset)))
   try:
-    for s, s2, n, lo_i, hi_i in it:
+    for m in it:
+      s, s2, n, lo_i, hi_i = finish_moments(m, dev) if isinstance(m, dict) else m
       total += s
       total2 += s2
       count += n

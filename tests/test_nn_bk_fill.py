@@ -481,3 +481,37 @@ def test_const_targets_zero_normalized_and_in_the_loss(fast):
   torch.testing.assert_close(seen["x"], a * ((1 - t5) * x0 + t5 * eps) + (1 - a) * eps)   # no-hit kept slots: t eps (x0 = 0)
   torch.testing.assert_close(loss, ((x0_hat.float() - x0).square() * a).sum() / (a.sum() * gd.CHANNELS), rtol=2e-6, atol=0)
   assert float(counts["opacity"]) == float(a.sum()) > float(hit.sum())
+
+
+# ---------------------------------------------------------------- nearest on the GPU outside training (moments, evals)
+
+
+def test_fill_device(monkeypatch):
+  assert gs_fill.fill_device("pushpull").type == "cpu"
+  assert gs_fill.fill_device("nearest").type == ("cuda" if CUDA else "cpu")
+  monkeypatch.setenv("GSVIAWT_FILL_CPU", "1")
+  assert gs_fill.fill_device("nearest").type == "cpu"
+
+
+def test_deferred_moments_equal_cpu_moments(monkeypatch):
+  """compute_stats' deferred path (rows from the worker, the free pass filled here: finish_moments) = _grid_moments' own (CPU)."""
+  from test_scale_encoding import synthetic
+  dense, source, _, hit = synthetic(28, 28, seed=4)
+  grid = grid_io.Grid.from_dense(dense)
+  grid.rows["gaussian_opacities"][::3] = 0.005
+  fill = gs_fill.normalize_fill({"mode": "on", "free": "dead", "method": "nearest"})
+  enc = gd.normalize_encoding(ENC)
+  monkeypatch.setenv("GSVIAWT_FILL_CPU", "1")
+  x0 = gd.encode_grid(grid, source, **enc)
+  want = gd._moments_of(torch.from_numpy(gs_fill.apply_fill(x0, grid, hit, {**fill, "nohit": False})), torch.from_numpy(hit))
+  p = {"rows": gd.encode_grid(grid, source, rows=True, **enc), "idx": grid.idx, "shape": grid.valid.shape,
+       "free_rows": gs_fill.free_rows(grid, fill), "method": "nearest", "align": True, "cache": None, "stamp": None}
+  for dev in ["cpu"] + (["cuda"] if CUDA else []):
+    got = gd.finish_moments(p, torch.device(dev))
+    for a, b in zip(got, want):
+      np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+  monkeypatch.delenv("GSVIAWT_FILL_CPU")
+  if CUDA:   # apply_fill in a main process with CUDA: on the GPU, the same values
+    np.testing.assert_array_equal(gs_fill.apply_fill(x0, grid, hit, fill),
+                                  gs_fill.fill_x0(torch.from_numpy(x0), torch.from_numpy(hit),
+                                                  torch.from_numpy(gs_fill.free_dense(grid, fill)), method="nearest").numpy())
