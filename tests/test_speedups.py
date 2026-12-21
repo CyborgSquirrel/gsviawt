@@ -109,11 +109,12 @@ NOHIT = {"mode": "on", "nohit": True, "free": "none"}   # diffusion.fill nohit (
 
 @pytest.mark.parametrize("kind", ["split", "trunk"])
 @pytest.mark.parametrize("cond_p", [0.0, 0.5])
-@pytest.mark.parametrize("fill", [None, NOHIT])
-def test_fast_loss_parts_against_the_full_sums(kind, cond_p, fill):
+@pytest.mark.parametrize("fill,dead", [(None, False), (NOHIT, False), (None, True)])   # (fill and dead_slots: one or the other)
+def test_fast_loss_parts_against_the_full_sums(kind, cond_p, fill, dead):
   m = _model(kind, cond_dropout={"p": cond_p}, **({"fill": fill} if fill else {}))
   assert m.fill_nohit == bool(fill)
   feats, hit, x0_raw, _, _ = base.data(b=4)
+  kw = {"dead": hit & (torch.rand(hit.shape, generator=torch.Generator().manual_seed(11)) < 0.3)} if dead else {}
   g = torch.Generator().manual_seed(3)
   shape = (4, base.L, gd.CHANNELS, base.H, base.H)
   out = {}
@@ -126,7 +127,7 @@ def test_fast_loss_parts_against_the_full_sums(kind, cond_p, fill):
     m.head = _FixedHead(pred, pred_br)
     m.fast_parts = fast
     torch.manual_seed(7)
-    loss, parts, counts, x0_hat, t = m.training_loss(feats, hit, x0_raw, return_pred=True)
+    loss, parts, counts, x0_hat, t = m.training_loss(feats, hit, x0_raw, return_pred=True, **kw)
     loss.backward()
     out[fast] = dict(loss=loss.detach(), parts=parts, counts=counts, t=t, grad=pred.grad, grad_br=None if pred_br is None else pred_br.grad,
                      pred0=pred.detach(), br0=None if pred_br is None else pred_br.detach(), rng=torch.get_rng_state())
@@ -136,6 +137,8 @@ def test_fast_loss_parts_against_the_full_sums(kind, cond_p, fill):
   assert list(a["parts"]) == list(b["parts"]) and list(a["counts"]) == list(b["counts"])
   if cond_p:
     assert "cond_kept" in a["parts"]
+  if dead:   # dead_slots unoccupied: the dead slots are in no part
+    assert float(a["counts"]["opacity"]) == float((hit & ~kw["dead"]).sum())
   if fill:   # the hit-only x0 loss: over fewer slots than the loss (the filled no-hit slots of kept tokens are in the loss)
     assert "x0_hit" in a["parts"] and 0 < float(a["counts"]["x0_hit"]) < float(a["counts"]["opacity"])
   for k in a["counts"]:
@@ -324,6 +327,18 @@ def test_sparse_dataset_items_scatter_to_the_dense_ones(data_dir, variant, monke
   assert fill is None or not torch.equal(dense["x0_raw"].cpu(), unfilled.float())   # (the fill ran)
   with pytest.raises(ValueError, match="slot_shuffle"):
     gd.SparseX0Dataset(gd.GridTargetDataset(w.inner, idx, enc, augment={"slot_shuffle": True}))
+
+
+def test_sparse_x0_default_falls_back_to_dense_with_slot_shuffle():
+  """speedups.sparse_x0 (on by default) with diffusion.augment.slot_shuffle: the training loader stays dense (no error);
+  without it the loader is the sparse one."""
+  for augment in (None, {"slot_shuffle": True}):
+    ds = gd.GridTargetDataset.__new__(gd.GridTargetDataset)   # (only what the loader's construction reads)
+    ds.inner, ds.augment = [0, 1], augment
+    dm = types.SimpleNamespace(train_ds=ds, cfg=OmegaConf.create({"diffusion": {"enabled": True}, "data": {}, "loader": {"batch_size": 1}}))
+    loader = train_gs.GSDataModule.train_dataloader(dm)
+    assert isinstance(loader.dataset, gd.SparseX0Dataset) == (augment is None)
+    assert (loader.collate_fn is gd.collate_sparse_x0) == (augment is None)
 
 
 def test_on_after_batch_transfer_scatters_training_batches_only():

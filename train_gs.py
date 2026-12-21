@@ -753,7 +753,10 @@ class GSDataModule(pl.LightningDataModule):
     repeat = int(self.cfg.data.get("repeat", 1))
     ds, collate = self.train_ds, collate_with_batch_size
     if speedup(self.cfg, "sparse_x0") and diffusion_enabled(self.cfg):   # x0 as its valid rows; GSLightningModule scatters them
-      ds, collate = gs_diffusion.SparseX0Dataset(ds), gs_diffusion.collate_sparse_x0
+      if getattr(ds, "augment", None):   # (the default since the smooth-fill merge: slot-shuffle recipes keep running, dense)
+        log.warning("speedups.sparse_x0 off: incompatible with diffusion.augment.slot_shuffle (the training loader stays dense)")
+      else:
+        ds, collate = gs_diffusion.SparseX0Dataset(ds), gs_diffusion.collate_sparse_x0
     return DataLoader(
       ds if repeat == 1 else ConcatDataset([ds] * repeat),
       shuffle=True,
