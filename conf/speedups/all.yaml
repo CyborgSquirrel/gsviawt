@@ -1,0 +1,15 @@
+# All seven training-loop speed-ups on (speedups=all); see none.yaml (the default) for what each switch does.
+fused_adamw: true      # 1  the optimizer (cfg.optim, an AdamW/Adam partial) built with fused=True; gradient clipping then done by
+                       #    GSLightningModule.configure_gradient_clipping (Lightning refuses a fused optimizer + clipping under
+                       #    bf16-mixed although there is no scaler); a resumed run is re-set to this choice after the restore
+batched_photom: true   # 2  the training's rendering loss (diffusion.photom): only the hit slots of x0_hat gathered and decoded, ONE
+                       #    gsplat call (packed=False) for the whole batch, no torch.utils.checkpoint around it; validations unchanged
+checkpoint_mid: false  # 3  false: the middle blocks of a split_branches head (mid shared | merged) are never activation-checkpointed
+                       #    (the branch blocks keep diffusion.checkpoint_activations); true: they follow checkpoint_activations
+foreach_ema: true      # 4  EMAWeights.update as two foreach ops over all tensors (bit-identical to the per-tensor loop)
+clock_sync: events     # 5  TrainClock: step = torch.cuda.synchronize at every batch end | events = no sync: CUDA events, each
+                       #    batch's interval from its start to its GPU work's end, overlaps counted once (module.TrainClock)
+fast_loss_parts: true  # 6  the x0 loss and its logged parts from per-(volume, layer, channel) sums (gradients bit-identical, the
+                       #    loss value to rounding); one host sync for all the parts' counts
+sparse_x0: true        # 7  the training loader ships x0 as its valid rows (N, 14) fp16 (custom collate), scattered into the dense
+                       #    x0_raw on the GPU (on_after_batch_transfer): the same values; validation loaders stay dense
