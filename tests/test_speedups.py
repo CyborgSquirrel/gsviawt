@@ -8,7 +8,9 @@
   5 clock_sync       events: the union of the batches' [start, GPU end] intervals, ~ the synchronizing clock's total
   6 fast_loss_parts  the same parts / counts (exact counts), the loss to rounding, the gradient into the prediction bit for bit
   7 sparse_x0        the scattered dense x0_raw = the dataset's dense one, bit for bit
-  and the defaults (conf/speedups/none.yaml) are the code before them (speedup() without the key)."""
+  conf/speedups/none.yaml is the code before them; the default (and a config without the key) is all.yaml, all seven on.
+  With diffusion.fill (smooth-fill): sparse + GPU fill = dense + GPU fill bit for bit, fast x0_hit = the full sums', and the batched
+  render prunes diffusion.dead_slots' dead slots as the per-item path does."""
 import os
 import random
 import sys
@@ -36,21 +38,25 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # ---------------------------------------------------------------- config
 
 
-def test_defaults_are_the_code_before():
+def test_defaults_are_all_on():
   none = OmegaConf.load(os.path.join(ROOT, "conf", "speedups", "none.yaml"))
-  assert dict(none) == train_gs.SPEEDUP_DEFAULTS
   allc = OmegaConf.load(os.path.join(ROOT, "conf", "speedups", "all.yaml"))
+  assert dict(allc) == train_gs.SPEEDUP_DEFAULTS == gd.SPEEDUP_DEFAULTS
   assert set(allc) == set(none) and all(allc[k] != none[k] for k in none)   # all seven switched
-  for k, v in train_gs.SPEEDUP_DEFAULTS.items():   # a config without the group (saved runs, tests): the defaults
+  # none.yaml = the code before the speed-ups (each switch at the value that skips it)
+  assert dict(none) == {"fused_adamw": False, "batched_photom": False, "checkpoint_mid": True, "foreach_ema": False,
+                        "clock_sync": "step", "fast_loss_parts": False, "sparse_x0": False}
+  for k, v in train_gs.SPEEDUP_DEFAULTS.items():   # a config without the group (old runs resumed, eval_diffusion, tests): all on
     assert train_gs.speedup(OmegaConf.create({}), k) == v
+  assert train_gs.speedup is gd.speedup
 
 
 def test_hydra_group(tmp_path):
   from hydra import compose, initialize_config_dir
   with initialize_config_dir(config_dir=os.path.join(ROOT, "conf"), version_base=None):
     assert dict(compose(config_name="train_gs", overrides=[f"output_dir={tmp_path}"]).speedups) == train_gs.SPEEDUP_DEFAULTS
-    on = compose(config_name="train_gs", overrides=[f"output_dir={tmp_path}", "speedups=all", "speedups.clock_sync=step"])
-    assert on.speedups.fused_adamw and on.speedups.sparse_x0 and on.speedups.clock_sync == "step"
+    off = compose(config_name="train_gs", overrides=[f"output_dir={tmp_path}", "speedups=none", "speedups.fused_adamw=true"])
+    assert off.speedups.fused_adamw and not off.speedups.sparse_x0 and off.speedups.clock_sync == "step"
 
 
 # ---------------------------------------------------------------- 4 EMA
@@ -98,10 +104,15 @@ class _FixedHead(nn.Module):
     return (self.pred, self.pred_br) if branches else self.pred
 
 
+NOHIT = {"mode": "on", "nohit": True, "free": "none"}   # diffusion.fill nohit (smooth-fill): its x0_hit part
+
+
 @pytest.mark.parametrize("kind", ["split", "trunk"])
 @pytest.mark.parametrize("cond_p", [0.0, 0.5])
-def test_fast_loss_parts_against_the_full_sums(kind, cond_p):
-  m = _model(kind, cond_dropout={"p": cond_p})
+@pytest.mark.parametrize("fill", [None, NOHIT])
+def test_fast_loss_parts_against_the_full_sums(kind, cond_p, fill):
+  m = _model(kind, cond_dropout={"p": cond_p}, **({"fill": fill} if fill else {}))
+  assert m.fill_nohit == bool(fill)
   feats, hit, x0_raw, _, _ = base.data(b=4)
   g = torch.Generator().manual_seed(3)
   shape = (4, base.L, gd.CHANNELS, base.H, base.H)
@@ -125,6 +136,8 @@ def test_fast_loss_parts_against_the_full_sums(kind, cond_p):
   assert list(a["parts"]) == list(b["parts"]) and list(a["counts"]) == list(b["counts"])
   if cond_p:
     assert "cond_kept" in a["parts"]
+  if fill:   # the hit-only x0 loss: over fewer slots than the loss (the filled no-hit slots of kept tokens are in the loss)
+    assert "x0_hit" in a["parts"] and 0 < float(a["counts"]["x0_hit"]) < float(a["counts"]["opacity"])
   for k in a["counts"]:
     assert torch.equal(torch.as_tensor(a["counts"][k]), torch.as_tensor(b["counts"][k])), k
   for k, v in a["parts"].items():
@@ -141,12 +154,13 @@ def test_fast_loss_parts_against_the_full_sums(kind, cond_p):
 
 
 @pytest.mark.parametrize("kind", ["split", "trunk"])
-def test_fast_loss_parts_real_heads_with_corrector(kind):
+@pytest.mark.parametrize("fill", [None, NOHIT])
+def test_fast_loss_parts_real_heads_with_corrector(kind, fill):
   corr = sg.CORR if kind == "split" else {"enabled": True, "num_blocks": 2, "photom": "both", "residual": False}
   feats, hit, x0_raw, _, _ = base.data(b=3)
   res = {}
   for fast in (False, True):
-    m = _model(kind, corrector=corr)
+    m = _model(kind, corrector=corr, **({"fill": fill} if fill else {}))
     m.fast_parts = fast
     torch.manual_seed(7)
     loss, parts, counts, x0_hat, t, c = m.training_loss(feats, hit, x0_raw, return_pred=True, corrector=True)
@@ -154,6 +168,7 @@ def test_fast_loss_parts_real_heads_with_corrector(kind):
     res[fast] = (loss.detach(), parts, c["loss"].detach(), c["parts"], {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None})
   (la, pa, ca, cpa, ga), (lb, pb, cb, cpb, gb) = res[False], res[True]
   assert torch.allclose(la, lb, rtol=2e-6) and torch.allclose(ca, cb, rtol=2e-6)
+  assert ("x0_hit" in pa) == bool(fill)
   for x, y in ((pa, pb), (cpa, cpb)):
     assert list(x) == list(y)
     for k in x:
@@ -205,9 +220,12 @@ def test_checkpoint_mid_off_same_forward_and_gradients(monkeypatch):
 
 
 def test_checkpoint_mid_default_follows_checkpoint_activations():
-  cfg = sg.split_cfg(token_drop="empty", checkpoint_activations=True)   # no speedups key
+  cfg = sg.split_cfg(token_drop="empty", checkpoint_activations=True)   # the golden configs: speedups=none
   m = gd.GSDiffusionModel(cfg, base.stats())
   assert m.head.checkpoint_mid is True and m.fast_parts is False
+  del cfg["speedups"]   # a config without the group: the speed-ups' defaults, all on
+  m = gd.GSDiffusionModel(cfg, base.stats())
+  assert m.head.checkpoint_mid is False and m.fast_parts is True
 
 
 # ---------------------------------------------------------------- 7 sparse x0
@@ -260,7 +278,8 @@ def test_encode_grid_rows_are_the_dense_values():
 
 
 @pytest.mark.data
-def test_sparse_dataset_items_scatter_to_the_dense_ones(data_dir):
+@pytest.mark.parametrize("variant", ["plain", "dead", "nohit", "t1dead"])
+def test_sparse_dataset_items_scatter_to_the_dense_ones(data_dir, variant, monkeypatch):
   import tempfile
   from gs_dataset import WTFeatureDataset, render_catalog
   from util import collate_with_batch_size
@@ -271,20 +290,38 @@ def test_sparse_dataset_items_scatter_to_the_dense_ones(data_dir):
   cat = render_catalog(src)
   cat = cat.take([p for p, v in enumerate(cat.df["view_idx"].to_list()) if v in set(idx)])
   enc = {"scale_order": "sorted", "scale_floor_px": 0.1}
+  fill = {"nohit": {"mode": "on", "nohit": True, "free": "none"}, "t1dead": {"mode": "on", "nohit": True, "free": "dead"}}.get(variant)
   w = gd.GridTargetDataset(WTFeatureDataset(listing, cat, num_layers=6, num_views=2, depth_size=None, image_size=504,
-                                            read_features=False), idx, enc)
+                                            read_features=False), idx, enc, dead_opacity=0.01 if variant == "dead" else None,
+                           fill=fill)
   n = min(len(w), 3)
+  if fill:   # the training loader's way (train_gs.fill_on_device): the loader ships the free mask, the fill runs on the device
+    with pytest.raises(ValueError, match="fill_in_loader"):
+      gd.SparseX0Dataset(w)[0]   # the fill in the loader: a filled x0 is no hit rows
+    w.fill_in_loader = False
   random.seed(5)
   dense = collate_with_batch_size([w[i] for i in range(n)])
   random.seed(5)
   sparse = gd.collate_sparse_x0([gd.SparseX0Dataset(w)[i] for i in range(n)])
   assert "x0_raw" not in sparse and sparse["x0_rows"].dtype == torch.float16
-  dev = "cuda" if torch.cuda.is_available() else "cpu"
-  sparse["source"]["hit"] = sparse["source"]["hit"].to(dev)
-  sparse["x0_rows"] = sparse["x0_rows"].to(dev)
-  got = gd.scatter_x0_rows(sparse)["x0_raw"].cpu()
-  assert got.dtype == dense["x0_raw"].dtype and torch.equal(got, dense["x0_raw"])
-  assert torch.equal(sparse["image"], dense["image"]) and torch.equal(sparse["views"]["rgb"], dense["views"]["rgb"])
+  assert set(sparse) == set(dense) - {"x0_raw"} | {"x0_rows"}   # (dead, fill_pending, fill_free: the dense item's)
+  dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  monkeypatch.delenv("GSVIAWT_FILL_TIMING", raising=False)
+  fake = types.SimpleNamespace(cfg=OmegaConf.create({"diffusion": {"fill": fill}} if fill else {}), device=dev)
+
+  def to_dev(b):
+    return {k: (v.to(dev) if torch.is_tensor(v) else {kk: vv.to(dev) for kk, vv in v.items()} if isinstance(v, dict) else v)
+            for k, v in b.items()}
+  if variant == "dead":
+    assert torch.equal(sparse["dead"], dense["dead"]) and dense["dead"].any()
+  if variant == "t1dead":
+    assert torch.equal(sparse["fill_free"], dense["fill_free"]) and dense["fill_free"].any()
+  unfilled = dense["x0_raw"]
+  dense = train_gs.GSLightningModule.on_after_batch_transfer(fake, to_dev(dense), 0)
+  got = train_gs.GSLightningModule.on_after_batch_transfer(fake, to_dev(sparse), 0)
+  assert got["x0_raw"].dtype == dense["x0_raw"].dtype and torch.equal(got["x0_raw"], dense["x0_raw"])
+  assert torch.equal(sparse["image"], dense["image"].cpu()) and torch.equal(sparse["views"]["rgb"], dense["views"]["rgb"].cpu())
+  assert fill is None or not torch.equal(dense["x0_raw"].cpu(), unfilled.float())   # (the fill ran)
   with pytest.raises(ValueError, match="slot_shuffle"):
     gd.SparseX0Dataset(gd.GridTargetDataset(w.inner, idx, enc, augment={"slot_shuffle": True}))
 
@@ -299,10 +336,38 @@ def test_on_after_batch_transfer_scatters_training_batches_only():
   assert train_gs.GSLightningModule.on_after_batch_transfer(fake, dense, 0) is dense
 
 
+@pytest.mark.parametrize("free", [False, True])
+def test_sparse_then_gpu_fill_equals_dense_fill(free, monkeypatch):
+  """diffusion.fill on the device after speedups.sparse_x0's scatter (one on_after_batch_transfer: scatter, then fill) = the dense
+  batch's fill, bit for bit; free (T1 dead): the loader's free mask rides along."""
+  monkeypatch.delenv("GSVIAWT_FILL_TIMING", raising=False)
+  x0, hit = _dense_x0(2, seed=1)
+  hit[:, 0] = True   # (a hit in every layer pair, so the push-pull has sources)
+  x0 = torch.randn(x0.shape, generator=torch.Generator().manual_seed(2)).half() * hit[:, None]
+  rows = torch.cat([x0[i].permute(1, 2, 3, 0)[hit[i]] for i in range(2)])
+  fr = hit & (torch.rand(hit.shape, generator=torch.Generator().manual_seed(3)) < 0.3) if free else None
+  dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+  cfg = OmegaConf.create({"diffusion": {"fill": {"mode": "on", "nohit": True, "free": "dead" if free else "none"}}})
+  fake = types.SimpleNamespace(cfg=cfg, device=dev)
+
+  def batch(**x0_part):
+    return {**x0_part, "source": {"hit": hit.clone()}, "batch_size": 2, "fill_pending": torch.ones(2, dtype=torch.bool),
+            **({"fill_free": fr.clone()} if free else {})}
+  dense = train_gs.GSLightningModule.on_after_batch_transfer(fake, batch(x0_raw=x0.clone()), 0)
+  sparse = train_gs.GSLightningModule.on_after_batch_transfer(fake, batch(x0_rows=rows.clone()), 0)
+  for out in (dense, sparse):
+    assert "x0_rows" not in out and "fill_pending" not in out and "fill_free" not in out
+  assert torch.equal(sparse["x0_raw"], dense["x0_raw"]) and sparse["x0_raw"].dtype == torch.float32
+  got = sparse["x0_raw"].cpu()
+  assert got.permute(0, 2, 3, 4, 1)[~hit].abs().sum() > 0   # (filled: not the zeros at the no-hit slots)
+  if free:
+    assert (got[:, 0][fr] == -7).all()   # freed: off
+
+
 # ---------------------------------------------------------------- 2 batched photometric render
 
 
-def _photom_fake(data_dir, batched, floor_px=None):
+def _photom_fake(data_dir, batched, floor_px=None, dead=False):
   import tempfile
   from gs_dataset import WTFeatureDataset, render_catalog
   from module import DSSIMLoss
@@ -314,7 +379,7 @@ def _photom_fake(data_dir, batched, floor_px=None):
   cat = render_catalog(src)
   cat = cat.take([p for p, v in enumerate(cat.df["view_idx"].to_list()) if v in set(idx)])
   w = gd.GridTargetDataset(WTFeatureDataset(listing, cat, num_layers=6, num_views=2, depth_size=None, image_size=504,
-                                            read_features=False), idx)
+                                            read_features=False), idx, dead_opacity=0.01 if dead else None)
   mean, std, lo, hi = gd.compute_stats(w, idx)[:4]
   dev = torch.device("cuda")
   model = gd.GSDiffusionModel.__new__(gd.GSDiffusionModel)
@@ -326,7 +391,8 @@ def _photom_fake(data_dir, batched, floor_px=None):
     model.register_buffer(n, v.float())
   cfg = OmegaConf.create({"loss": {"photom": {"for": ["target"], "l1_weight": 1.0, "dssim_weight": 0.85}},
                           "diffusion": {"photom": {"enabled": True, "weight": 1.0, "t_range": [0.0, 0.7], "t_reduce": "max",
-                                                   "validate": True}},
+                                                   "validate": True},
+                                        **({"dead_slots": {"mode": "unoccupied", "opacity": 0.01}} if dead else {})},
                           "speedups": {"batched_photom": batched}})
   logged = {}
   fake = types.SimpleNamespace(cfg=cfg, device=dev, model=model.to(dev), dssim=DSSIMLoss(reduction="none").to(dev),
@@ -344,11 +410,13 @@ def _photom_fake(data_dir, batched, floor_px=None):
 
 @pytest.mark.cuda
 @pytest.mark.data
-@pytest.mark.parametrize("floor_px", [None, 0.1])
-def test_batched_photom_matches_the_per_item_render(data_dir, floor_px):
+@pytest.mark.parametrize("floor_px,dead", [(None, False), (0.1, False), (None, True)])
+def test_batched_photom_matches_the_per_item_render(data_dir, floor_px, dead):
+  """dead: diffusion.dead_slots unoccupied -- the per-item path's prune_dead (the dense decode's dead slots at opacity 0) and the
+  batched render's own (the gathered rows') render the same pruned prediction."""
   res = {}
   for batched in (False, True, "again"):   # again: the per-item path once more (its own run-to-run noise)
-    fake, batch, x0, logged = _photom_fake(data_dir, batched is True, floor_px)
+    fake, batch, x0, logged = _photom_fake(data_dir, batched is True, floor_px, dead)
     g = torch.Generator(device="cuda").manual_seed(0)
     x0_hat = (x0 + 0.3 * torch.randn(x0.shape, device="cuda", generator=g)).requires_grad_(True)
     t = torch.full((x0.shape[0], 6), 0.1, device="cuda")
@@ -364,6 +432,11 @@ def test_batched_photom_matches_the_per_item_render(data_dir, floor_px):
     assert abs(loga[k][0] - logb[k][0]) <= 1e-4 * max(1.0, abs(loga[k][0])) and loga[k][1] == logb[k][1], k
   hit = batch["source"]["hit"]
   assert float((gb.abs().sum(2) * ~hit).max()) == 0   # no gradient outside the hit slots (the padding rows)
+  if dead:   # pruned: the dead slots get no gradient on either path (a Gaussian at opacity 0 is not in the image)
+    d = batch["dead"]
+    assert d.any() and (d & hit).equal(d)
+    assert float(ga.abs().sum(2)[d].max()) == 0 and float(gb.abs().sum(2)[d].max()) == 0
+    hit = hit & ~d
   # per slot: all but a handful agree to ~1e-6 of the channel's largest gradient. The handful (degenerate Gaussians: rotation /
   # offset channels) differ by O(the largest) -- as much as the per-item path differs from ITSELF run to run (the rasterizer's
   # atomic accumulation of near-cancelling terms): at most as many outliers as the per-item path's own, plus a margin

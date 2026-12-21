@@ -1,7 +1,7 @@
-# Training-loop speed-ups (bla/speedups/PLAN.md, items 1-7), one switch each. This file is the default (`speedups: none` in
-# train_gs.yaml's defaults): every switch at the behaviour of the code before them. speedups=all (all.yaml) turns all seven on;
-# single ones as usual, e.g. speedups.fused_adamw=true. Configs saved before this group existed have no `speedups` key: the
-# code reads each switch with these defaults.
+# Training-loop speed-ups (bla/speedups/PLAN.md, items 1-7), one switch each, all OFF: the behaviour of the code before them
+# (speedups=none). The default is all.yaml (`speedups: all` in train_gs.yaml's defaults, since the smooth-fill merge); single ones
+# as usual, e.g. speedups=none speedups.fused_adamw=true. Configs saved before this group existed have no `speedups` key: the code
+# reads each switch with all.yaml's values (gs_diffusion.SPEEDUP_DEFAULTS), so old runs resumed get the speed-ups too.
 fused_adamw: false     # 1  the optimizer (cfg.optim, an AdamW/Adam partial) built with fused=True; gradient clipping then done by
                        #    GSLightningModule.configure_gradient_clipping (Lightning refuses a fused optimizer + clipping under
                        #    bf16-mixed although there is no scaler); a resumed run is re-set to this choice after the restore

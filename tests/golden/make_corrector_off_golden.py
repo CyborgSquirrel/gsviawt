@@ -17,8 +17,16 @@ H = GRID * PS
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "corrector_off_28dd842.pt")
 
 
+# speedups=none (conf/speedups/none.yaml; absent at 28dd842, where the key is ignored): the golden values are the code before the
+# speed-ups, and a config without the group now gets them all (gs_diffusion.SPEEDUP_DEFAULTS); the speed-ups' own paths are
+# compared with these in tests/test_speedups.py
+_NONE = os.path.join(ROOT, "conf", "speedups", "none.yaml")
+SPEEDUPS_NONE = OmegaConf.to_container(OmegaConf.load(_NONE)) if os.path.exists(_NONE) else {}
+
+
 def model_cfg(**diffusion):
   return OmegaConf.create({
+    "speedups": SPEEDUPS_NONE,
     "model": {"backbone": {"_target_": "torch.nn.Identity"}, "patch_size": PS, "feature_dim": FEAT,
               "transformer": {"layer_scale_init": 1e-4}},
     "data": {"num_layers": L},

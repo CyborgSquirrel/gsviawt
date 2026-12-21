@@ -165,14 +165,8 @@ def prune_dead(cfg, batch, gauss):
   return {**gauss, "opacity": gauss["opacity"] * live}
 
 
-SPEEDUP_DEFAULTS = {"fused_adamw": False, "batched_photom": False, "checkpoint_mid": True, "foreach_ema": False, "clock_sync": "step",
-                    "fast_loss_parts": False, "sparse_x0": False}   # = conf/speedups/none.yaml
-
-
-def speedup(cfg, name):
-  """cfg.speedups.<name> (bla/speedups/PLAN.md items 1-7, conf/speedups/); a config without it (saved before the group existed, a
-  test's) has the default of conf/speedups/none.yaml: the code as before."""
-  return OmegaConf.select(cfg, f"speedups.{name}", default=SPEEDUP_DEFAULTS[name])
+SPEEDUP_DEFAULTS = gs_diffusion.SPEEDUP_DEFAULTS   # = conf/speedups/all.yaml: a config without the group gets all seven on
+speedup = gs_diffusion.speedup                     # cfg.speedups.<name>, SPEEDUP_DEFAULTS without the key
 
 
 def diffusion_enabled(cfg):

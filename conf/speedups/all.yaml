@@ -1,4 +1,6 @@
-# All seven training-loop speed-ups on (speedups=all); see none.yaml (the default) for what each switch does.
+# All seven training-loop speed-ups on: the default (`speedups: all` in train_gs.yaml's defaults; also what a config without the
+# group gets, gs_diffusion.SPEEDUP_DEFAULTS). speedups=none (none.yaml): every switch off, the code before them; that file says what
+# each switch does.
 fused_adamw: true      # 1  the optimizer (cfg.optim, an AdamW/Adam partial) built with fused=True; gradient clipping then done by
                        #    GSLightningModule.configure_gradient_clipping (Lightning refuses a fused optimizer + clipping under
                        #    bf16-mixed although there is no scaler); a resumed run is re-set to this choice after the restore

@@ -12,8 +12,8 @@ defaults:
   # LR scheduler: step_cosine (warmup + cosine over total_steps), time_wsd (warmup-stable-decay over
   # max_seconds of training time; also stops the run -- see conf/sched/time_wsd.yaml), or sched=null for none
   - sched: step_cosine
-  # training-loop speed-ups (conf/speedups/none.yaml: each switch, all off = the code before them); speedups=all: all on
-  - speedups: none
+  # training-loop speed-ups (conf/speedups/all.yaml, the default: all seven on); speedups=none: each switch off = the code before them
+  - speedups: all
   - _self_
 
 # Stop after this many seconds of TRAINING time (the optimization pass of each batch: forward, backward,

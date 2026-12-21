@@ -531,6 +531,17 @@ def make_listing(grid_index, source_h5, out_path):
   return out_path
 
 
+# Training-loop speed-ups (conf/speedups/): a config without the group (saved before it existed: old runs resumed, eval_diffusion,
+# tests' own configs) has these, = conf/speedups/all.yaml -- all seven on (speedups=none: the code before them, each switch off).
+SPEEDUP_DEFAULTS = {"fused_adamw": True, "batched_photom": True, "checkpoint_mid": False, "foreach_ema": True, "clock_sync": "events",
+                    "fast_loss_parts": True, "sparse_x0": True}
+
+
+def speedup(cfg, name):
+  """cfg.speedups.<name> (bla/speedups/PLAN.md items 1-7, conf/speedups/); without the key: SPEEDUP_DEFAULTS (all on)."""
+  return OmegaConf.select(cfg, f"speedups.{name}", default=SPEEDUP_DEFAULTS[name])
+
+
 SHUFFLE_TARGETS = ("shuffled", "canonical")
 
 
@@ -1876,8 +1887,8 @@ class GSDiffusionModel(nn.Module):
             readout=str(d.get("readout", "linear")), in_proj=str(d.get("in_proj", "shared")),
             in_proj_image_dim=d.get("in_proj_image_dim"), attention=str(d.get("attention", "frame_ray_global")),
             film=str(d.get("film", "frame")), colour_separate=False, mask_attn=mask_attn)
-    self.fast_parts = bool(OmegaConf.select(cfg, "speedups.fast_loss_parts", default=False))   # (without the key: as before)
-    if not bool(OmegaConf.select(cfg, "speedups.checkpoint_mid", default=True)):   # (configs without the key: as before)
+    self.fast_parts = bool(speedup(cfg, "fast_loss_parts"))
+    if not bool(speedup(cfg, "checkpoint_mid")):
       for head in (self.head, getattr(self, "corrector", None)):
         if isinstance(head, SplitBranchHead):
           head.checkpoint_mid = False
