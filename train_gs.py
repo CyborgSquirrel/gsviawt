@@ -71,6 +71,7 @@ from gs_dataset import (OPENGL_TO_OPENCV, WTFeatureDataset, _EmptyDataset,  # no
 from gs_decoder import PatchGaussianHead  # noqa: E402
 import gs_diffusion  # noqa: E402
 import gs_fill  # noqa: E402
+import gs_pointdrop  # noqa: E402
 from module import (DSSIMLoss, Events, ProgressWandbLogger, SameDirCheckpointIO, TrainClock, _completed_steps,  # noqa: E402
                     make_scheduler, needs_clock)
 from util import collate_with_batch_size, pipe, set_mode, timed  # noqa: E402
@@ -122,19 +123,40 @@ def x0_fill(cfg):
   return gs_fill.normalize_fill(OmegaConf.to_container(f) if f is not None else None)
 
 
-def fill_batch(batch, device, nohit):
+def fill_batch(batch, device, nohit, method="pushpull", align=True):
   """diffusion.fill on the device: a batch whose items the loader left unfilled ("fill_pending": GridTargetDataset with
   fill_in_loader False) gets its x0_raw filled here (gs_fill.fill_x0 per volume, on the half-precision x0 the loader ships ->
-  float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged."""
+  float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged. method nearest: all
+  volumes' maps in one fill_x0 call (every map is filled on its own: the per-volume result). align: gs_fill.quat_align."""
   if "fill_pending" not in batch:
     return batch
   batch.pop("fill_pending")
   free = batch.pop("fill_free", None)
   hit = batch["source"]["hit"]
   x0 = batch["x0_raw"].to(device)
-  batch["x0_raw"] = torch.stack([gs_fill.fill_x0(x0[i], hit[i].to(device), None if free is None else free[i].to(device), nohit)
+  if method == "nearest":
+    b, c, l, h, w = x0.shape
+    flat = lambda m: m.to(device).reshape(b * l, h, w)
+    out = gs_fill.fill_x0(x0.transpose(0, 1).reshape(c, b * l, h, w), flat(hit), None if free is None else flat(free), nohit,
+                          method="nearest")
+    batch["x0_raw"] = out.reshape(c, b, l, h, w).transpose(0, 1).contiguous()
+    return batch
+  batch["x0_raw"] = torch.stack([gs_fill.fill_x0(x0[i], hit[i].to(device), None if free is None else free[i].to(device), nohit,
+                                                 method=method, align=align)
                                  for i in range(x0.shape[0])])
   return batch
+
+
+def point_drop_cfg(cfg):
+  """cfg.diffusion.point_drop, completed with the defaults (a config without it: off)."""
+  d = OmegaConf.select(cfg, "diffusion.point_drop", default=None)
+  return gs_pointdrop.normalize_point_drop(OmegaConf.to_container(d) if d is not None else None)
+
+
+def fill_args(cfg):
+  """fill_batch's arguments after (batch, device) for this config's diffusion.fill and encoding."""
+  f = x0_fill(cfg)
+  return f["nohit"], f["method"], gs_fill.quat_align(x0_encoding(cfg))
 
 
 def fill_on_device(dm):
@@ -714,7 +736,7 @@ class GSDataModule(pl.LightningDataModule):
       augment = cfg.diffusion.get("augment")
       self.train_ds = gs_diffusion.GridTargetDataset(
         self.train_ds, grid_index, enc, augment=OmegaConf.to_container(augment) if augment is not None else None, dead_opacity=dead,
-        fill=fill)
+        fill=fill, point_drop=point_drop_cfg(cfg))
       self.val_datasets = {n: gs_diffusion.GridTargetDataset(ds, grid_index, enc, seeded=True, dead_opacity=dead, fill=fill)
                            for n, ds in self.val_datasets.items()}
       for name, spec in (d.get("extra_val_sets") or {}).items():
@@ -994,19 +1016,23 @@ class GSLightningModule(pl.LightningModule):
     loader's unfilled x0 (dense or just scattered) filled on the device (fill_batch); any other batch unchanged."""
     if isinstance(batch, dict) and "x0_rows" in batch:   # first: the fill reads the dense x0_raw
       batch = gs_diffusion.scatter_x0_rows(batch)
-    if isinstance(batch, dict) and "fill_pending" in batch:
-      if not os.environ.get("GSVIAWT_FILL_TIMING"):
-        return fill_batch(batch, self.device, x0_fill(self.cfg)["nohit"])
-      # GSVIAWT_FILL_TIMING=1 (profiling only: the synchronizes stall the pipeline): the fill's GPU time, logged every 200 batches
+    timing = bool(os.environ.get("GSVIAWT_FILL_TIMING")) and isinstance(batch, dict) and (
+      "fill_pending" in batch or "point_drop" in batch)
+    if timing:   # GSVIAWT_FILL_TIMING=1 (profiling only: the synchronizes stall the pipeline): point drop + fill GPU time
       torch.cuda.synchronize()
       t0 = time.perf_counter()
-      out = fill_batch(batch, self.device, x0_fill(self.cfg)["nohit"])
+    if isinstance(batch, dict) and batch.pop("point_drop", None) is not None:   # diffusion.point_drop (training items only): before
+      seed = self.cfg.get("train_seed") if self.cfg.get("train_seed") is not None else (self.cfg.get("seed") or 0)
+      gen = gs_pointdrop.generator_for(self.device, seed, self.global_step)                          # the fill (the removed slots
+      batch = gs_pointdrop.point_drop_batch(batch, point_drop_cfg(self.cfg), gen)                     # are filled as no-hit ones)
+    if isinstance(batch, dict) and "fill_pending" in batch:
+      batch = fill_batch(batch, self.device, *fill_args(self.cfg))
+    if timing:   # logged every 200 batches
       torch.cuda.synchronize()
       self._fill_t = getattr(self, "_fill_t", []) + [time.perf_counter() - t0]
       if len(self._fill_t) % 200 == 0:
-        log.info("FILLTIME %d batches: mean %.1f ms / batch (last 200 %.1f ms)", len(self._fill_t),
+        log.info("FILLTIME %d batches: mean %.1f ms / batch (last 200 %.1f ms; point drop + fill)", len(self._fill_t),
                  1e3 * np.mean(self._fill_t), 1e3 * np.mean(self._fill_t[-200:]))
-      return out
     return batch
 
   def training_step(self, batch, batch_idx):
@@ -1137,6 +1163,8 @@ class GSLightningModule(pl.LightningModule):
     """WT's loss: the squared distance of the predicted x0 to x0 on the valid slots. A loss above `factor` times its running
     average is skipped (no optimizer step), as in WT's recipe, and so is a non-finite one (gs_diffusion.SpikeSkip)."""
     B = batch["batch_size"]
+    for k, v in (batch.pop("point_drop_stats", None) or {}).items():   # diffusion.point_drop: what this step removed
+      self._log_metric("train", f"point_drop/{k}", v, B)
     loss, parts, counts, x0_hat, t, *corr = self._diffusion_losses(batch)
     corr = corr[0] if corr else None   # diffusion.corrector: the corrector's loss dict
     # diffusion.cond_dropout (p > 0 only): the (B,) mask of the samples whose image condition was the null this step

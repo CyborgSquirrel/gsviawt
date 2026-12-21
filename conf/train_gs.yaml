@@ -553,6 +553,9 @@ diffusion:
     rot_form: keep             # which of each Gaussian's 4 equivalent quaternions (two axes flipped) is stored, after the sort:
                                # keep (as fitted; after the sort effectively random) | canonical (largest |w|) | random (fresh per encode;
                                # for rendering-only training: with the x0 loss the rotation target is then unpredictable)
+                               # | bk (canonical, then per Gaussian the one of its 8 versions (forms, +-q) that agrees with its hit
+                               # neighbours: gs_rotfix, precomputed by compute_rot_bk.py into <grids>.rotbk.h5 next to each packed
+                               # grids file; sign as picked; not with scale_order random / empty_opacity / augment.slot_shuffle)
     empty_opacity: null        # fitted Gaussians with opacity below this become the canonical empty Gaussian in x0 (opacity half of it, on
                                # the point, isotropic one pixel footprint, identity rotation, grey): the model no longer has to predict the
                                # arbitrary parameters of invisible Gaussians; the slot stays valid. null: off (as fitted)
@@ -581,6 +584,22 @@ diffusion:
     opacity_threshold: 0.01
     prune_frac: 0.5
     masks: null                # free importance: directory of compute_importance.py's files (one per packed grids.h5)
+    method: pushpull           # pushpull | nearest (every hole copies all channels of its nearest source slot of the layer: jump
+                               # flooding, gs_fill.nearest_index; same passes, -7 at freed slots; moments cache tagged "nn")
+    loss: dense                # dense: the filled no-hit slots of kept tokens are in the x0 loss | hit: only the hit slots are
+                               # (the baseline's loss mask); the filled slots stay the network input and are fed back when sampling
+  # Point drop (gs_pointdrop; a training regularizer): every training step, points of the source cloud (depth-peel hit slots) are
+  # removed on the device, before the fill -- they become no-hit slots everywhere (input, token packing, loss as no-hit, not
+  # rendered); the photometric target is unchanged; nothing is removed when validating / sampling. rule: truncate (the slot and
+  # every deeper slot of its pixel) | repeel (the slot alone, the deeper ones move up a layer with their anchors and targets).
+  # select: all (rate = the fraction of hit slots actually removed per sample, calibrated exactly) | dead (each dead slot, fitted
+  # opacity < opacity_threshold, a seed with probability rate). Logged: train/point_drop/*. Off: as before, bit for bit
+  point_drop:
+    mode: "off"                # "off" | "on"
+    select: all
+    rule: truncate
+    rate: 0.1
+    opacity_threshold: 0.01
   # Render-invariant augmentation of the TRAINING grids (gs_diffusion.augment_x0; the statistics, validations and eval are not
   # augmented): the same Gaussians written down differently. Meant for rendering-only training (x0_weight=0): with the x0 loss on, a
   # shuffled target is unpredictable.
