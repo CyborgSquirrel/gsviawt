@@ -18,6 +18,12 @@ pixel distance; ties: the smallest row-major index), found by jump flooding (nea
 slots and the empty layers as above. Quaternions are copied as they are. align False (rot_form bk, whose stored quaternion
 versions are neighbour-consistent): the push-pull averages the quaternions as stored (no Markley sign alignment, no w >= 0 after);
 the Markley axis only where an average cancels.
+method mix: per hole mix_alpha * NN + (1 - mix_alpha) * push-pull, both of the same pass (the NN of the same sources), every
+channel; the kept / hit slots exact, the two passes, the -7 of the freed slots and the empty layers as above. Quaternions follow the
+push-pull's convention: the NN copy is taken from the values the push-pull averages (align True: sign-aligned to the layer's mean
+axis; align False, rot_form bk: as stored), mixed with the push-pull's renormalized quaternion, renormalized (the Markley axis where
+the mix cancels), w >= 0 after only with align True. (The offline analysis bla/smooth_fill/normconv sign-aligned for every
+encoding; with bk the training mixes the stored versions.) mix_alpha 0: push-pull, 1: nearest (to float rounding).
 loss (training): dense = the filled no-hit slots of kept tokens are in the x0 loss | hit = only the hit slots (the baseline's loss
 mask; the filled slots are still the network input and fed back when sampling).
 
@@ -43,10 +49,11 @@ OFF_LOGIT = -7.0                 # = -gs_diffusion.OPACITY_LOGIT_CLAMP
 QUAT = slice(4, 8)
 FILL_MODES = ("off", "on")
 FILL_FREES = ("none", "dead", "importance")
-FILL_METHODS = ("pushpull", "nearest", "const")   # const: no fill here; the model's no-hit targets are 0 normalized (the mean)
+FILL_METHODS = ("pushpull", "nearest", "const", "mix")   # const: no fill here; the model's no-hit targets are 0 normalized (the
+                                                         # mean); mix: mix_alpha NN + (1 - mix_alpha) push-pull
 FILL_LOSSES = ("dense", "hit")
 FILL_DEFAULTS = dict(mode="off", nohit=True, free="none", opacity_threshold=0.01, prune_frac=0.5, masks=None, method="pushpull",
-                     loss="dense")
+                     loss="dense", mix_alpha=0.5)
 FILL_DTYPE = torch.float32      # fill_x0: the fill's dtype (float64 is ~18x slower on consumer GPUs; equal to fs_compute to ~1e-5)
 TRAIN_VIEWS = tuple(range(0, 45, 5))   # the importance's views (with the anchor)
 IMPORTANCE_LAYOUT = "importance_low"
@@ -77,6 +84,9 @@ def normalize_fill(d):
     raise ValueError(f"diffusion.fill.method must be one of {FILL_METHODS}, got {d['method']!r}")
   if d["loss"] not in FILL_LOSSES:
     raise ValueError(f"diffusion.fill.loss must be one of {FILL_LOSSES}, got {d['loss']!r}")
+  d["mix_alpha"] = float(d["mix_alpha"])
+  if not 0 <= d["mix_alpha"] <= 1:
+    raise ValueError(f"diffusion.fill.mix_alpha must be in [0, 1], got {d['mix_alpha']}")
   if d["method"] == "const" and (not d["nohit"] or d["free"] != "none"):
     raise ValueError("diffusion.fill.method=const: only nohit=true, free=none (the no-hit targets are the channel means)")
   if d["mode"] == "on" and not d["nohit"] and d["free"] == "none":
@@ -101,7 +111,9 @@ def fill_tag(fill):
   elif f["free"] == "importance":
     parts.append(f"imp{f['prune_frac']:g}dead{f['opacity_threshold']:g}")
   if f["method"] == "nearest":   # (loss, const: no tag, the statistics don't depend on them: const fills no hit slot)
-    parts.append({"nearest": "nn"}[f["method"]])
+    parts.append("nn")
+  elif f["method"] == "mix":     # (mix_alpha only matters for mix)
+    parts.append(f"mix{f['mix_alpha']:g}")
   return "".join(parts)
 
 
@@ -136,13 +148,16 @@ def push_pull(v, w):
   return filled[:, :, :h, :wd]
 
 
-def fill_layers(x, src, dst, pyramid_dtype=None, align=True):
+def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None):
   """x (N, C, H, W) raw x0 maps (one layer each), src / dst (N, H, W) bool -> x with its dst slots filled from its src slots
   (a new tensor; the other slots unchanged). fs_compute.fill_layer per map: quaternions sign-aligned to the map's mean axis
   (principal eigenvector of sum q q^T over src) before the push-pull, renormalized (an average that cancels: the mean axis) and
   put back to w >= 0 after; a map with dst but no src: its dst 0. pyramid_dtype: the push-pull's dtype (None: x's); the sign
   alignment and the renormalization stay in x's. align False (rot_form bk): the quaternions averaged as stored, renormalized (the
-  mean axis where the average cancels), no w >= 0."""
+  mean axis where the average cancels), no w >= 0. mix_alpha (method mix; None: push-pull): every dst slot = mix_alpha * its
+  nearest src slot's value (nearest_index, of the values the push-pull averages: sign-aligned or as stored) + (1 - mix_alpha) *
+  the push-pull's; the quaternion part of the push-pull renormalized first and the mix renormalized again (the mean axis where it
+  cancels), w >= 0 after only with align."""
   out = x.clone()
   has_src, has_dst = src.flatten(1).any(1), dst.flatten(1).any(1)
   for i in torch.nonzero(has_dst & ~has_src)[:, 0].tolist():
@@ -157,21 +172,30 @@ def fill_layers(x, src, dst, pyramid_dtype=None, align=True):
     sign = torch.where(torch.einsum("ni,nihw->nhw", ev, q) < 0, -1.0, 1.0).to(q.dtype)
     y[:, QUAT] = q * sign[:, None]
   f = push_pull(y if pyramid_dtype is None else y.to(pyramid_dtype), s).to(y.dtype)
-  qf = f[:, QUAT]
-  nq = qf.norm(dim=1, keepdim=True)
-  qf = torch.where(nq > 1e-6, qf / nq.clamp_min(1e-12), ev[:, :, None, None].expand_as(qf))
+
+  def unit(q):   # renormalized; the map's mean axis where the average cancels
+    nq = q.norm(dim=1, keepdim=True)
+    return torch.where(nq > 1e-6, q / nq.clamp_min(1e-12), ev[:, :, None, None].expand_as(q))
+
+  qf = unit(f[:, QUAT])
+  if mix_alpha is not None:
+    a = float(mix_alpha)
+    nn = copy_from(y, nearest_index(s), d)                         # (every dst slot of these maps has a source)
+    f[:, QUAT] = qf
+    f = a * nn + (1 - a) * f
+    qf = unit(f[:, QUAT])
   f[:, QUAT] = torch.where(qf[:, :1] < 0, -qf, qf) if align else qf
   out[idx] = torch.where(d[:, None], f, x[idx])
   return out
 
 
-def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None, method="pushpull", align=True):
+def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None, method="pushpull", align=True, mix_alpha=0.5):
   """The fill of one grid's raw x0 (C, L, H, W) (tensor, any float dtype, any device): free (L, H, W) bool (None: no free slots)
   filled from the kept hit slots and set to OFF_LOGIT; then (nohit) the slots without a hit filled from all hit slots
   (fs_compute.run_one's T1 and whole-layer passes). -> (C, L, H, W) float32. pyramid_dtype: the push-pulls' (float32 by default:
   float64 is ~18x slower on consumer GPUs; the result is fs_compute's (float64) to ~1e-6, tests/test_smooth_fill.py).
   method: pushpull | nearest (copy the nearest source slot, nearest_index; every map on its own, so L may be a batch's B * L).
-  align: fill_layers' (push-pull only)."""
+  align: fill_layers' (push-pull, mix). mix_alpha: method mix's (fill_layers; every map on its own, so L may be B * L here too)."""
   if method not in FILL_METHODS:
     raise ValueError(f"fill_x0: method must be one of {FILL_METHODS}, got {method!r}")
   hit = hit.to(x0.device, torch.bool)
@@ -183,13 +207,13 @@ def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None
     if method == "nearest":
       x = copy_from(x, nearest_index(hit & ~free), free)
     else:
-      x = fill_layers(x, hit & ~free, free, pyramid_dtype, align)
+      x = fill_layers(x, hit & ~free, free, pyramid_dtype, align, mix_alpha if method == "mix" else None)
     x[:, 0] = torch.where(free, torch.full_like(x[:, 0], OFF_LOGIT), x[:, 0])
   if nohit:
     if method == "nearest":
       x = copy_from(x, nearest_index(hit), ~hit)
     else:
-      x = fill_layers(x, hit, ~hit, pyramid_dtype, align)
+      x = fill_layers(x, hit, ~hit, pyramid_dtype, align, mix_alpha if method == "mix" else None)
   return x.transpose(0, 1).float().contiguous()
 
 
@@ -324,10 +348,10 @@ def free_dense(grid, fill, ref=None):
 
 
 def fill_device(method):
-  """Where apply_fill fills: method nearest on the GPU when this is a main process with CUDA (eval_diffusion, previews; the eager CPU
+  """Where apply_fill fills: method nearest / mix on the GPU when this is a main process with CUDA (eval_diffusion, previews; the eager CPU
   jump flooding takes ~10 s a grid) -- the same integer arithmetic and copies, so the same result as on the CPU (GSVIAWT_FILL_CPU=1:
   the CPU anyway); everything else (and DataLoader workers) on the CPU."""
-  if method != "nearest" or os.environ.get("GSVIAWT_FILL_CPU") == "1" or torch.utils.data.get_worker_info() is not None:
+  if method not in ("nearest", "mix") or os.environ.get("GSVIAWT_FILL_CPU") == "1" or torch.utils.data.get_worker_info() is not None:
     return torch.device("cpu")
   return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
@@ -341,7 +365,8 @@ def apply_fill(x0, grid, hit, fill, ref=None, align=True):
   free = free_dense(grid, f, ref)
   dev = fill_device(f["method"])
   return fill_x0(torch.from_numpy(np.asarray(x0)).to(dev), torch.as_tensor(np.asarray(hit, bool)),
-                 None if free is None else torch.from_numpy(free), f["nohit"], method=f["method"], align=align).cpu().numpy()
+                 None if free is None else torch.from_numpy(free), f["nohit"], method=f["method"], align=align,
+                 mix_alpha=f["mix_alpha"]).cpu().numpy()
 
 
 # ---------------------------------------------------------------------------------------------------------- importance files

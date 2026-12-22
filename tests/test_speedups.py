@@ -281,7 +281,7 @@ def test_encode_grid_rows_are_the_dense_values():
 
 
 @pytest.mark.data
-@pytest.mark.parametrize("variant", ["plain", "dead", "nohit", "t1dead"])
+@pytest.mark.parametrize("variant", ["plain", "dead", "nohit", "t1dead", "t1deadmix"])
 def test_sparse_dataset_items_scatter_to_the_dense_ones(data_dir, variant, monkeypatch):
   import tempfile
   from gs_dataset import WTFeatureDataset, render_catalog
@@ -293,7 +293,8 @@ def test_sparse_dataset_items_scatter_to_the_dense_ones(data_dir, variant, monke
   cat = render_catalog(src)
   cat = cat.take([p for p, v in enumerate(cat.df["view_idx"].to_list()) if v in set(idx)])
   enc = {"scale_order": "sorted", "scale_floor_px": 0.1}
-  fill = {"nohit": {"mode": "on", "nohit": True, "free": "none"}, "t1dead": {"mode": "on", "nohit": True, "free": "dead"}}.get(variant)
+  fill = {"nohit": {"mode": "on", "nohit": True, "free": "none"}, "t1dead": {"mode": "on", "nohit": True, "free": "dead"},
+          "t1deadmix": {"mode": "on", "nohit": True, "free": "dead", "method": "mix", "mix_alpha": 0.5}}.get(variant)
   w = gd.GridTargetDataset(WTFeatureDataset(listing, cat, num_layers=6, num_views=2, depth_size=None, image_size=504,
                                             read_features=False), idx, enc, dead_opacity=0.01 if variant == "dead" else None,
                            fill=fill)
@@ -317,7 +318,7 @@ def test_sparse_dataset_items_scatter_to_the_dense_ones(data_dir, variant, monke
             for k, v in b.items()}
   if variant == "dead":
     assert torch.equal(sparse["dead"], dense["dead"]) and dense["dead"].any()
-  if variant == "t1dead":
+  if variant in ("t1dead", "t1deadmix"):
     assert torch.equal(sparse["fill_free"], dense["fill_free"]) and dense["fill_free"].any()
   unfilled = dense["x0_raw"]
   dense = train_gs.GSLightningModule.on_after_batch_transfer(fake, to_dev(dense), 0)

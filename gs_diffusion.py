@@ -824,7 +824,7 @@ def _save_moments(cache, stamp, moments):
 
 
 def finish_moments(p, device):
-  """A deferred _grid_moments (defer=True: diffusion.fill method nearest with free slots, from a DataLoader worker) finished in
+  """A deferred _grid_moments (defer=True: diffusion.fill method nearest / mix with free slots, from a DataLoader worker) finished in
   this process on `device`: the grid's dense x0 from its rows, the free pass filled (gs_fill.fill_x0, as apply_fill does), the
   moments over the hit slots, cached. -> the moments (the same numbers as _grid_moments without defer)."""
   li, yi, xi = (torch.from_numpy(np.asarray(a)) for a in p["idx"])
@@ -834,7 +834,8 @@ def finish_moments(p, device):
   hit[li, yi, xi] = True
   free = torch.zeros_like(hit)
   free[li, yi, xi] = torch.as_tensor(p["free_rows"])
-  x0 = gs_fill.fill_x0(x0.to(device), hit, free, nohit=False, method=p["method"], align=p["align"]).cpu()
+  x0 = gs_fill.fill_x0(x0.to(device), hit, free, nohit=False, method=p["method"], align=p["align"],
+                       mix_alpha=p.get("mix_alpha", 0.5)).cpu()
   moments = _moments_of(x0, hit)
   _save_moments(p["cache"], p["stamp"], moments)
   return moments
@@ -844,7 +845,7 @@ def _grid_moments(dataset, i, path, cache_dir, defer=False):
   """(sum, sum of squares, count, min, max) of the x0 channels over the valid slots of volume i; cached per grid (a grid file:
   its size + mtime; a packed file's grid: the packed file's, _moments_entry) and per encoding (dataset.encoding: its own
   subdirectory of cache_dir). cache_dir may be a function of the grid (moments_cache_dir: each grid's own grids dir / packed file's
-  dir). defer (diffusion.fill method nearest with free slots, in a DataLoader worker): an uncached grid comes back as the dict
+  dir). defer (diffusion.fill method nearest / mix with free slots, in a DataLoader worker): an uncached grid comes back as the dict
   finish_moments completes on the GPU (its hit rows, slots, free rows: the fill is not done here)."""
   if callable(cache_dir):
     cache_dir = cache_dir(path)
@@ -870,7 +871,8 @@ def _grid_moments(dataset, i, path, cache_dir, defer=False):
     rows = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), rows=True,
                        rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
     return {"rows": rows, "idx": grid.idx, "shape": grid.valid.shape, "free_rows": gs_fill.free_rows(grid, fill, path),
-            "method": fill["method"], "align": gs_fill.quat_align(dataset.encoding), "cache": cache, "stamp": stamp}
+            "method": fill["method"], "mix_alpha": fill["mix_alpha"], "align": gs_fill.quat_align(dataset.encoding), "cache": cache,
+            "stamp": stamp}
   x0 = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])),
                    rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
   if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill: the freed hit slots' values (nohit alone: no hit slot changes)
@@ -907,9 +909,9 @@ def compute_stats(dataset, grid_index, cache_dir=None):
   hi = np.full(CHANNELS, -np.inf)
   count = 0
   fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
-  # diffusion.fill method nearest with free slots: the workers encode, this process fills on the GPU (finish_moments; the CPU jump
-  # flooding takes ~10 s a grid)
-  defer = (fill["mode"] == "on" and fill["method"] == "nearest" and fill["free"] != "none" and torch.cuda.is_available()
+  # diffusion.fill method nearest / mix with free slots: the workers encode, this process fills on the GPU (finish_moments; the CPU
+  # jump flooding takes ~10 s a grid)
+  defer = (fill["mode"] == "on" and fill["method"] in ("nearest", "mix") and fill["free"] != "none" and torch.cuda.is_available()
            and os.environ.get("GSVIAWT_FILL_CPU") != "1")
   dev = torch.device("cuda") if defer else None
   if fill["mode"] == "on":   # diffusion.fill: its own (uncached at first) moments, a fill per grid with free slots -- in parallel

@@ -515,3 +515,160 @@ def test_deferred_moments_equal_cpu_moments(monkeypatch):
     np.testing.assert_array_equal(gs_fill.apply_fill(x0, grid, hit, fill),
                                   gs_fill.fill_x0(torch.from_numpy(x0), torch.from_numpy(hit),
                                                   torch.from_numpy(gs_fill.free_dense(grid, fill)), method="nearest").numpy())
+
+
+# ---------------------------------------------------------------- method mix: alpha NN + (1 - alpha) push-pull
+
+
+def _mix(x, hit, free, alpha, align=True, nohit=True, dev="cpu"):
+  return gs_fill.fill_x0(torch.from_numpy(x).to(dev), torch.from_numpy(hit), None if free is None else torch.from_numpy(free),
+                         nohit, method="mix", mix_alpha=alpha, align=align).cpu()
+
+
+def _bk_fixture(seed):
+  """fixture() with the quaternions' signs random (as bk stores them: some w < 0)."""
+  x, hit, free = fixture(seed=seed)
+  sign = np.where(np.random.default_rng(seed + 10).random(hit.shape) < 0.5, -1.0, 1.0)
+  x[4:8] *= sign
+  return x, hit, free
+
+
+def _unit_axis_sign(q):
+  return np.where(q[:1] < 0, -q, q)
+
+
+@pytest.mark.parametrize("align", [True, False])
+def test_mix_alpha0_is_pushpull_alpha1_is_nearest(align):
+  x, hit, free = (fixture if align else _bk_fixture)(seed=0)
+  keep = np.ones(14, bool)
+  keep[4:8] = False
+  for fr in (None, free):
+    pp = gs_fill.fill_x0(torch.from_numpy(x), torch.from_numpy(hit), None if fr is None else torch.from_numpy(fr), align=align)
+    nn = gs_fill.fill_x0(torch.from_numpy(x), torch.from_numpy(hit), None if fr is None else torch.from_numpy(fr), method="nearest")
+    m0, m1 = _mix(x, hit, fr, 0.0, align), _mix(x, hit, fr, 1.0, align)
+    assert torch.equal(m0[keep], pp[keep]) and torch.equal(m1[keep], nn[keep])          # non-quaternion channels: bit for bit
+    torch.testing.assert_close(m0[4:8], pp[4:8], rtol=0, atol=1e-6)                       # quaternions: a unit one renormalized
+    # quaternions of alpha 1: nearest's (layers 0-3; layer 4 with free: every hit freed, pass 1 leaves 0 quaternions there, pass 2's
+    # mix of zeros falls back to the layer axis as the push-pull does, nearest copies the zeros)
+    q1, qn = m1[4:8, :4].numpy(), nn[4:8, :4].numpy()
+    if align:   # (align: the NN copy of the sign-aligned values, then w >= 0 -- nearest copies as stored: equal up to the sign)
+      q1, qn = _unit_axis_sign(q1), _unit_axis_sign(qn)
+    np.testing.assert_allclose(q1, qn, rtol=0, atol=1e-6)
+    if fr is not None:
+      np.testing.assert_allclose(m1[4:8, 4].norm(dim=0)[torch.from_numpy(~hit[4])].numpy(), 1, atol=1e-6)
+
+
+@pytest.mark.parametrize("align", [True, False])
+def test_mix_half_is_the_average_per_pass(align):
+  """One pass at a time (pass 2 of the two-pass mix reads the freed slots' MIXED values, so the whole chain is not the average of
+  the two chains): non-quaternion channels = (NN + PP) / 2 exactly, quaternions = the renormalized average (bk: as stored)."""
+  x, hit, free = (fixture if align else _bk_fixture)(seed=1)
+  keep = np.ones(14, bool)
+  keep[4:8] = False
+  for fr, nohit in ((None, True), (free, False)):
+    kw = dict(nohit=nohit)
+    t = lambda m: None if m is None else torch.from_numpy(m)
+    pp = gs_fill.fill_x0(torch.from_numpy(x), torch.from_numpy(hit), t(fr), align=align, **kw)
+    nn = gs_fill.fill_x0(torch.from_numpy(x), torch.from_numpy(hit), t(fr), method="nearest", **kw)
+    got = _mix(x, hit, fr, 0.5, align, nohit)
+    want = 0.5 * nn + 0.5 * pp
+    filled = torch.from_numpy(~hit if fr is None else fr)
+    if fr is not None:
+      want[0][filled] = -7.0
+    assert torch.equal(got[keep], torch.where(filled, want, torch.from_numpy(x).float())[keep])
+    if not align:   # bk: the stored quaternions averaged, renormalized
+      q, g = want[4:8, :4], got[4:8, :4]   # (layers 0-3: sources in both passes)
+      torch.testing.assert_close(g, torch.where(filled[:4], q / q.norm(dim=0, keepdim=True), g), rtol=0, atol=1e-6)
+    assert torch.allclose(got[4:8, :4].norm(dim=0)[filled[:4]], torch.tensor(1.0), atol=1e-5)   # (layers 0-3: sources in both passes)
+
+
+def test_mix_bk_stored_signs_and_cancelling_axis():
+  """bk (align False): sources all -q -> filled -q (no w >= 0); align True: q. NN and push-pull of opposite signs cancel: the axis."""
+  h = w = 16
+  q = np.array([-0.6, 0.48, 0.64, 0.0])
+  x = np.zeros((14, 1, h, w))
+  hit = np.zeros((1, h, w), bool)
+  hit[0, 4:9, 4:9] = True
+  x[4:8, 0][:, hit[0]] = q[:, None]
+  for align, want in ((True, -q), (False, q)):
+    y = _mix(x, hit, None, 0.5, align).numpy()
+    np.testing.assert_allclose(y[4:8, 0][:, ~hit[0]], np.repeat(want[:, None], (~hit[0]).sum(), 1), atol=1e-6)
+  x[4:8, 0, 4:9, 4:6] = -q[:, None, None]
+  y = _mix(x, hit, None, 0.5, False).numpy()
+  np.testing.assert_allclose(np.linalg.norm(y[4:8, 0], axis=0)[~hit[0]], 1, atol=1e-5)
+
+
+@pytest.mark.parametrize("align", [True, False])
+def test_mix_hit_untouched_freed_off_empty_zero(align):
+  x, hit, free = (fixture if align else _bk_fixture)(seed=2)
+  y = _mix(x, hit, free, 0.5, align).numpy()
+  keep = hit & ~free
+  np.testing.assert_array_equal(y[:, keep], x[:, keep].astype(np.float32))         # kept hit slots: bit for bit
+  assert (y[0][free] == -7).all()                                                   # freed: off
+  assert (y[1:, 4][:, free[4]] == 0).all()                                           # layer 4 all freed: no source, 0
+  assert (y[:, 5] == 0).all()                                                       # a layer without hits: 0
+  only = _mix(x, hit, free, 0.5, align, nohit=False).numpy()
+  assert (only[:, ~hit] == 0).all()
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA")
+@pytest.mark.parametrize("align", [True, False])
+def test_mix_cpu_equals_gpu(align, monkeypatch):
+  """The GPU fill (training, moments, evals) = the CPU's: the NN part exactly (integer JFA), the push-pull to float32 rounding
+  (as test_smooth_fill's push-pull CPU / GPU tolerance); the compiled JFA too."""
+  x, hit, free = (fixture if align else _bk_fixture)(seed=3)
+  for fr in (None, free):
+    cpu = _mix(x, hit, fr, 0.5, align)
+    torch.testing.assert_close(_mix(x, hit, fr, 0.5, align, dev="cuda"), cpu, rtol=0, atol=1e-5)
+  monkeypatch.setenv("GSVIAWT_JFA_COMPILE", "1")
+  torch.testing.assert_close(_mix(x, hit, free, 0.5, align, dev="cuda"), cpu, rtol=0, atol=1e-5)
+
+
+def test_fill_batch_mix_equals_per_volume():
+  x, hit, free = _bk_fixture(seed=4)
+  x0h = torch.from_numpy(x.astype(np.float32)).half()
+  x2 = torch.stack([x0h, x0h.flip(-1)])
+  hit2, free2 = torch.stack([torch.from_numpy(hit), torch.from_numpy(hit).flip(-1)]), torch.stack([torch.from_numpy(free), torch.from_numpy(free).flip(-1)])
+  dev = torch.device("cuda" if CUDA else "cpu")
+  for align in (True, False):
+    batch = {"fill_pending": torch.ones(2, dtype=torch.bool), "fill_free": free2, "source": {"hit": hit2}, "x0_raw": x2}
+    out = train_gs.fill_batch(batch, dev, True, "mix", align, 0.5)
+    for i in range(2):
+      want = gs_fill.fill_x0(x2[i].float().to(dev), hit2[i], free2[i], method="mix", align=align, mix_alpha=0.5)
+      torch.testing.assert_close(out["x0_raw"][i], want, rtol=0, atol=1e-5)
+
+
+def test_mix_config_tags_and_args():
+  f = gs_fill.normalize_fill({"mode": "on", "free": "dead", "method": "mix", "mix_alpha": 0.5})
+  assert gs_fill.fill_tag(f) == "fillnohitdead0.01mix0.5"
+  assert gs_fill.fill_tag({**f, "mix_alpha": 0.25}) == "fillnohitdead0.01mix0.25"
+  assert gs_fill.fill_tag({"mode": "on", "free": "dead", "mix_alpha": 0.25}) == "fillnohitdead0.01"   # pushpull: no alpha tag
+  for bad in (-0.1, 1.5):
+    with pytest.raises(ValueError, match="mix_alpha"):
+      gs_fill.normalize_fill({"mode": "on", "method": "mix", "mix_alpha": bad})
+  ds = types.SimpleNamespace(encoding=gd.normalize_encoding({**ENC, "rot_form": "bk"}), fill=f)
+  assert gd.stats_tag(ds) == "sort_floor0.1px_rotbk_fillnohitdead0.01mix0.5"
+  cfg = OmegaConf.create({"diffusion": {"fill": f, "scale_encoding": {**ENC, "rot_form": "bk"}}})
+  assert train_gs.fill_args(cfg) == (True, "mix", False, 0.5)
+  assert gs_fill.fill_device("mix").type == ("cuda" if CUDA else "cpu")
+
+
+def test_deferred_moments_mix_equal_cpu_moments(monkeypatch):
+  from test_scale_encoding import synthetic
+  dense, source, _, hit = synthetic(28, 28, seed=4)
+  grid = grid_io.Grid.from_dense(dense)
+  grid.rows["gaussian_opacities"][::3] = 0.005
+  fill = gs_fill.normalize_fill({"mode": "on", "free": "dead", "method": "mix", "mix_alpha": 0.5})
+  enc = gd.normalize_encoding(ENC)
+  monkeypatch.setenv("GSVIAWT_FILL_CPU", "1")
+  x0 = gd.encode_grid(grid, source, **enc)
+  want = gd._moments_of(torch.from_numpy(gs_fill.apply_fill(x0, grid, hit, {**fill, "nohit": False})), torch.from_numpy(hit))
+  p = {"rows": gd.encode_grid(grid, source, rows=True, **enc), "idx": grid.idx, "shape": grid.valid.shape,
+       "free_rows": gs_fill.free_rows(grid, fill), "method": "mix", "mix_alpha": 0.5, "align": True, "cache": None, "stamp": None}
+  got = gd.finish_moments(p, torch.device("cpu"))
+  for a, b in zip(got, want):
+    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+  if CUDA:
+    got = gd.finish_moments(p, torch.device("cuda"))
+    for a, b in zip(got, want):
+      np.testing.assert_allclose(np.asarray(a, np.float64), np.asarray(b, np.float64), rtol=1e-5, atol=1e-4)

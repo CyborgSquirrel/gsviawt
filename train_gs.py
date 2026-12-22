@@ -123,22 +123,23 @@ def x0_fill(cfg):
   return gs_fill.normalize_fill(OmegaConf.to_container(f) if f is not None else None)
 
 
-def fill_batch(batch, device, nohit, method="pushpull", align=True):
+def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.5):
   """diffusion.fill on the device: a batch whose items the loader left unfilled ("fill_pending": GridTargetDataset with
   fill_in_loader False) gets its x0_raw filled here (gs_fill.fill_x0 per volume, on the half-precision x0 the loader ships ->
   float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged. method nearest: all
-  volumes' maps in one fill_x0 call (every map is filled on its own: the per-volume result). align: gs_fill.quat_align."""
+  volumes' maps in one fill_x0 call (every map is filled on its own: the per-volume result); method mix: the same, with align and
+  mix_alpha. align: gs_fill.quat_align."""
   if "fill_pending" not in batch:
     return batch
   batch.pop("fill_pending")
   free = batch.pop("fill_free", None)
   hit = batch["source"]["hit"]
   x0 = batch["x0_raw"].to(device)
-  if method == "nearest":
+  if method in ("nearest", "mix"):
     b, c, l, h, w = x0.shape
     flat = lambda m: m.to(device).reshape(b * l, h, w)
     out = gs_fill.fill_x0(x0.transpose(0, 1).reshape(c, b * l, h, w), flat(hit), None if free is None else flat(free), nohit,
-                          method="nearest")
+                          method=method, align=align, mix_alpha=mix_alpha)
     batch["x0_raw"] = out.reshape(c, b, l, h, w).transpose(0, 1).contiguous()
     return batch
   batch["x0_raw"] = torch.stack([gs_fill.fill_x0(x0[i], hit[i].to(device), None if free is None else free[i].to(device), nohit,
@@ -156,7 +157,7 @@ def point_drop_cfg(cfg):
 def fill_args(cfg):
   """fill_batch's arguments after (batch, device) for this config's diffusion.fill and encoding."""
   f = x0_fill(cfg)
-  return f["nohit"], f["method"], gs_fill.quat_align(x0_encoding(cfg))
+  return f["nohit"], f["method"], gs_fill.quat_align(x0_encoding(cfg)), f["mix_alpha"]
 
 
 def fill_on_device(dm):
