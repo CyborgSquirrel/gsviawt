@@ -594,6 +594,8 @@ diffusion:
                                # mix (mix_alpha NN + (1 - mix_alpha) push-pull per hole, same passes; quaternions as the push-pull
                                # treats them for the rot_form, renormalized; moments cache tagged "mix<alpha>")
     mix_alpha: 0.5             # method mix: the NN weight (0: push-pull, 1: nearest)
+    freed_opacity: "off"       # "off": the freed slots' opacity logit -7 | keep: their own encoded (fitted, dead) logit; the other
+                               # 13 channels filled as with off; moments cache tagged "keepop"
     loss: dense                # dense: the filled no-hit slots of kept tokens are in the x0 loss | hit: only the hit slots are
                                # (the baseline's loss mask); the filled slots stay the network input and are fed back when sampling
   # Point drop (gs_pointdrop; a training regularizer): every training step, points of the source cloud (depth-peel hit slots) are

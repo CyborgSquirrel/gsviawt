@@ -123,12 +123,12 @@ def x0_fill(cfg):
   return gs_fill.normalize_fill(OmegaConf.to_container(f) if f is not None else None)
 
 
-def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.5):
+def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.5, freed_opacity="off"):
   """diffusion.fill on the device: a batch whose items the loader left unfilled ("fill_pending": GridTargetDataset with
   fill_in_loader False) gets its x0_raw filled here (gs_fill.fill_x0 per volume, on the half-precision x0 the loader ships ->
   float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged. method nearest: all
   volumes' maps in one fill_x0 call (every map is filled on its own: the per-volume result); method mix: the same, with align and
-  mix_alpha. align: gs_fill.quat_align."""
+  mix_alpha. align: gs_fill.quat_align. freed_opacity: diffusion.fill.freed_opacity (fill_x0's)."""
   if "fill_pending" not in batch:
     return batch
   batch.pop("fill_pending")
@@ -139,11 +139,11 @@ def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.
     b, c, l, h, w = x0.shape
     flat = lambda m: m.to(device).reshape(b * l, h, w)
     out = gs_fill.fill_x0(x0.transpose(0, 1).reshape(c, b * l, h, w), flat(hit), None if free is None else flat(free), nohit,
-                          method=method, align=align, mix_alpha=mix_alpha)
+                          method=method, align=align, mix_alpha=mix_alpha, freed_opacity=freed_opacity)
     batch["x0_raw"] = out.reshape(c, b, l, h, w).transpose(0, 1).contiguous()
     return batch
   batch["x0_raw"] = torch.stack([gs_fill.fill_x0(x0[i], hit[i].to(device), None if free is None else free[i].to(device), nohit,
-                                                 method=method, align=align)
+                                                 method=method, align=align, freed_opacity=freed_opacity)
                                  for i in range(x0.shape[0])])
   return batch
 
@@ -1044,7 +1044,7 @@ class GSLightningModule(pl.LightningModule):
       gen = gs_pointdrop.generator_for(self.device, seed, self.global_step)                          # the fill (the removed slots
       batch = gs_pointdrop.point_drop_batch(batch, point_drop_cfg(self.cfg), gen)                     # are filled as no-hit ones)
     if isinstance(batch, dict) and "fill_pending" in batch:
-      batch = fill_batch(batch, self.device, *fill_args(self.cfg))
+      batch = fill_batch(batch, self.device, *fill_args(self.cfg), freed_opacity=x0_fill(self.cfg)["freed_opacity"])
     if timing:   # logged every 200 batches
       torch.cuda.synchronize()
       self._fill_t = getattr(self, "_fill_t", []) + [time.perf_counter() - t0]

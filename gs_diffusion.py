@@ -835,7 +835,7 @@ def finish_moments(p, device):
   free = torch.zeros_like(hit)
   free[li, yi, xi] = torch.as_tensor(p["free_rows"])
   x0 = gs_fill.fill_x0(x0.to(device), hit, free, nohit=False, method=p["method"], align=p["align"],
-                       mix_alpha=p.get("mix_alpha", 0.5)).cpu()
+                       mix_alpha=p.get("mix_alpha", 0.5), freed_opacity=p.get("freed_opacity", "off")).cpu()
   moments = _moments_of(x0, hit)
   _save_moments(p["cache"], p["stamp"], moments)
   return moments
@@ -871,7 +871,8 @@ def _grid_moments(dataset, i, path, cache_dir, defer=False):
     rows = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), rows=True,
                        rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
     return {"rows": rows, "idx": grid.idx, "shape": grid.valid.shape, "free_rows": gs_fill.free_rows(grid, fill, path),
-            "method": fill["method"], "mix_alpha": fill["mix_alpha"], "align": gs_fill.quat_align(dataset.encoding), "cache": cache,
+            "method": fill["method"], "mix_alpha": fill["mix_alpha"], "freed_opacity": fill["freed_opacity"],
+            "align": gs_fill.quat_align(dataset.encoding), "cache": cache,
             "stamp": stamp}
   x0 = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])),
                    rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)

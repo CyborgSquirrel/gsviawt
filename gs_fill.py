@@ -7,6 +7,10 @@ Per grid, on the raw x0 encode_grid gives (CHANNELS, L, H, W), float64, every la
      clamp, sigmoid 9.1e-4 < gsplat's 1/255 cutoff -- off, invisible). free none: no such pass.
   2. nohit: the slots without a depth-peel hit push-pull filled from ALL hit slots (the freed ones with their pass-1 values
      included); the opacity there is the filled value (never rendered).
+freed_opacity keep (instead of off): pass 1 fills the freed slots' 13 other channels as above, but their opacity logit stays the
+slot's own encoded (fitted) value instead of OFF_LOGIT -- a dead Gaussian's logit, < logit(opacity_threshold) (the fitter freezes
+them near -5.54: sigmoid ~ 1/255, so they render faintly or are culled, as in the original fit). Pass 2 then sees those values
+(the no-hit opacity near freed slots is filled from them, not from -7); every other channel and slot is the off fill's.
 Push-pull (Gortler et al. 1996): pull = 2x2 averages weighted by the source mask down to 1x1 (coarse weight min(1, sum w));
 push = bilinear upsample, fine = w v + (1 - w) up. Quaternions are sign-aligned to the layer's mean axis (Markley: principal
 eigenvector of sum q q^T over the sources) before the averaging, renormalized and put back to w >= 0 after (an average that
@@ -52,8 +56,9 @@ FILL_FREES = ("none", "dead", "importance")
 FILL_METHODS = ("pushpull", "nearest", "const", "mix")   # const: no fill here; the model's no-hit targets are 0 normalized (the
                                                          # mean); mix: mix_alpha NN + (1 - mix_alpha) push-pull
 FILL_LOSSES = ("dense", "hit")
+FILL_FREED_OPACITIES = ("off", "keep")   # the freed slots' opacity logit: OFF_LOGIT | their own encoded (fitted) value
 FILL_DEFAULTS = dict(mode="off", nohit=True, free="none", opacity_threshold=0.01, prune_frac=0.5, masks=None, method="pushpull",
-                     loss="dense", mix_alpha=0.5)
+                     loss="dense", mix_alpha=0.5, freed_opacity="off")
 FILL_DTYPE = torch.float32      # fill_x0: the fill's dtype (float64 is ~18x slower on consumer GPUs; equal to fs_compute to ~1e-5)
 TRAIN_VIEWS = tuple(range(0, 45, 5))   # the importance's views (with the anchor)
 IMPORTANCE_LAYOUT = "importance_low"
@@ -87,6 +92,11 @@ def normalize_fill(d):
   d["mix_alpha"] = float(d["mix_alpha"])
   if not 0 <= d["mix_alpha"] <= 1:
     raise ValueError(f"diffusion.fill.mix_alpha must be in [0, 1], got {d['mix_alpha']}")
+  d["freed_opacity"] = "off" if d["freed_opacity"] in (False, None) else str(d["freed_opacity"])   # (YAML 1.1: off = False)
+  if d["freed_opacity"] not in FILL_FREED_OPACITIES:
+    raise ValueError(f"diffusion.fill.freed_opacity must be one of {FILL_FREED_OPACITIES}, got {d['freed_opacity']!r}")
+  if d["mode"] == "on" and d["freed_opacity"] == "keep" and d["free"] == "none":
+    raise ValueError("diffusion.fill.freed_opacity=keep needs free slots (diffusion.fill.free dead | importance)")
   if d["method"] == "const" and (not d["nohit"] or d["free"] != "none"):
     raise ValueError("diffusion.fill.method=const: only nohit=true, free=none (the no-hit targets are the channel means)")
   if d["mode"] == "on" and not d["nohit"] and d["free"] == "none":
@@ -114,6 +124,8 @@ def fill_tag(fill):
     parts.append("nn")
   elif f["method"] == "mix":     # (mix_alpha only matters for mix)
     parts.append(f"mix{f['mix_alpha']:g}")
+  if f["freed_opacity"] == "keep":   # (the freed slots are hit slots: their opacity is in the statistics)
+    parts.append("keepop")
   return "".join(parts)
 
 
@@ -189,31 +201,37 @@ def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None):
   return out
 
 
-def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None, method="pushpull", align=True, mix_alpha=0.5):
+def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None, method="pushpull", align=True, mix_alpha=0.5,
+            freed_opacity="off"):
   """The fill of one grid's raw x0 (C, L, H, W) (tensor, any float dtype, any device): free (L, H, W) bool (None: no free slots)
   filled from the kept hit slots and set to OFF_LOGIT; then (nohit) the slots without a hit filled from all hit slots
   (fs_compute.run_one's T1 and whole-layer passes). -> (C, L, H, W) float32. pyramid_dtype: the push-pulls' (float32 by default:
   float64 is ~18x slower on consumer GPUs; the result is fs_compute's (float64) to ~1e-6, tests/test_smooth_fill.py).
   method: pushpull | nearest (copy the nearest source slot, nearest_index; every map on its own, so L may be a batch's B * L).
-  align: fill_layers' (push-pull, mix). mix_alpha: method mix's (fill_layers; every map on its own, so L may be B * L here too)."""
+  align: fill_layers' (push-pull, mix). mix_alpha: method mix's (fill_layers; every map on its own, so L may be B * L here too).
+  freed_opacity: off (the free slots' opacity OFF_LOGIT) | keep (their own value in x0, in `dtype`)."""
   if method not in FILL_METHODS:
     raise ValueError(f"fill_x0: method must be one of {FILL_METHODS}, got {method!r}")
+  if freed_opacity not in FILL_FREED_OPACITIES:
+    raise ValueError(f"fill_x0: freed_opacity must be one of {FILL_FREED_OPACITIES}, got {freed_opacity!r}")
   with torch.autocast(device_type=x0.device.type, enabled=False):   # (eval_diffusion reads its volumes under bf16 autocast: the
-    return _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha)   # fill in `dtype` regardless; eigh)
+    return _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha,   # fill in `dtype` regardless; eigh)
+                    freed_opacity)
 
 
-def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha):
+def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha, freed_opacity="off"):
   hit = hit.to(x0.device, torch.bool)
   x = x0.to(dtype).transpose(0, 1)                                # (L, C, H, W)
   if method == "const":   # (the model sets the no-hit targets: they are 0 in normalized units)
     return x.transpose(0, 1).float().contiguous()
   if free is not None:
     free = free.to(x0.device, torch.bool)
+    own = x[:, 0].clone() if freed_opacity == "keep" else None   # (L, H, W): the encoded opacity logits
     if method == "nearest":
       x = copy_from(x, nearest_index(hit & ~free), free)
     else:
       x = fill_layers(x, hit & ~free, free, pyramid_dtype, align, mix_alpha if method == "mix" else None)
-    x[:, 0] = torch.where(free, torch.full_like(x[:, 0], OFF_LOGIT), x[:, 0])
+    x[:, 0] = torch.where(free, torch.full_like(x[:, 0], OFF_LOGIT) if own is None else own, x[:, 0])
   if nohit:
     if method == "nearest":
       x = copy_from(x, nearest_index(hit), ~hit)
@@ -371,7 +389,7 @@ def apply_fill(x0, grid, hit, fill, ref=None, align=True):
   dev = fill_device(f["method"])
   return fill_x0(torch.from_numpy(np.asarray(x0)).to(dev), torch.as_tensor(np.asarray(hit, bool)),
                  None if free is None else torch.from_numpy(free), f["nohit"], method=f["method"], align=align,
-                 mix_alpha=f["mix_alpha"]).cpu().numpy()
+                 mix_alpha=f["mix_alpha"], freed_opacity=f["freed_opacity"]).cpu().numpy()
 
 
 # ---------------------------------------------------------------------------------------------------------- importance files
