@@ -220,6 +220,22 @@ def check_corrector_state(model, state_dict, what):
                      "own config (diffusion.corrector.enabled=true)")
 
 
+def check_opacity_in_state(model, state_dict, what):
+  """A diffusion.split_branches model must not be loaded from a state_dict of another split_branches.opacity_in (the parameters
+  have the same shapes: the load itself would go through, with heads that mean other things). The opacity_in of a state_dict: its
+  buffer <head>.opacity_in_mask (none: the default, every opacity branch). state_dict: the Lightning module's (keys model.*)."""
+  for name in ("head", "corrector"):
+    head = getattr(model, name, None) if name in getattr(model, "_modules", {}) else None
+    if not isinstance(head, gs_diffusion.SplitBranchHead):
+      continue
+    mask = state_dict.get(f"model.{name}.opacity_in_mask")
+    saved = gs_diffusion.SPLIT_OPACITY_BRANCHES if mask is None else tuple(
+      n for n, m in zip(gs_diffusion.SPLIT_OPACITY_BRANCHES, mask.tolist()) if m)
+    if saved != head.opacity_in:
+      raise SystemExit(f"{what} was trained with diffusion.split_branches.opacity_in={list(saved)}, this config has "
+                       f"{list(head.opacity_in)}: use the run's own config")
+
+
 def catalog_transform_keys(df, expr):
   """The (mesh_id, view_idx) keys of the catalogue rows data.catalog_transform keeps: `expr` is a Python expression evaluated with
   `df` (the catalogue dataframe, plus a row-index column CATALOG_ROW) and `pl` (polars) in scope, which must return a DataFrame of
@@ -937,6 +953,7 @@ class GSLightningModule(pl.LightningModule):
           "masks would not match. Resume with the checkpoint's diffusion.fill")
       if "state_dict" in checkpoint:   # before the EMA (which only warns)
         check_corrector_state(self.model, checkpoint["state_dict"], "the checkpoint")
+        check_opacity_in_state(self.model, checkpoint["state_dict"], "the checkpoint")
     if self.ema is not None and "ema" in checkpoint:
       self.ema.load_state_dict(checkpoint["ema"])
       self._ema_fresh = False

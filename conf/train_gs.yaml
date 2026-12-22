@@ -463,6 +463,11 @@ diffusion:
     attn_pattern: joint          # the branch blocks' attention: joint (every block over all branches' tokens) | alt (joint branch
                                  # branch, repeated) | fact (joint branch patch, repeated) | a list of joint / branch / patch per block
                                  # (branch: own branch's tokens only; patch: a patch's K branch tokens only); non-joint: mid none only
+    opacity_in: [offset, colour, scale]   # the branches that also predict the opacity (merged: the mean of their predictions; each
+                                 # its own x0 loss channel, 16 loss channels by default); [colour]: only the colour branch (offset /
+                                 # scale 3 channels, 14 loss channels, no mean). A non-empty subset of offset, colour, scale
+    opacity_loss_weight: 1.0     # each opacity loss channel's weight, the split x0 loss divided by the weights' sum (1: the plain mean;
+                                 # opacity_in [colour] + 3: opacity's default share 3/16, (13 channels + 3 x opacity) / 16)
   # Correction Training (Ahn et al., arXiv 2610.14136; github.com/sunovivid/correction-training): a second head, the corrector C,
   # of the same kind as the denoiser D (diffusion.dim / in_proj / attention / film / readout / mask_attn, the same per-layer t
   # conditioning, image features (one backbone pass, shared), token packing and hit mask), num_blocks blocks of its own. Its token's

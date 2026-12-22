@@ -157,7 +157,8 @@ def slot_keep(keep):
 def test_normalize_split_branches():
   assert gd.normalize_split_branches(None) == {"enabled": False, "dim": 1024, "num_blocks": 9, "image_dim": 256, "mid": "none",
                                                "in_blocks": 4, "mid_blocks": 12, "mid_dim": None, "out_blocks": 2,
-                                               "attn_pattern": ["joint"] * 9}
+                                               "attn_pattern": ["joint"] * 9, "opacity_in": ("offset", "colour", "scale"),
+                                               "opacity_loss_weight": 1.0}
   assert gd.normalize_split_branches({"mid": "shared"})["mid_dim"] == 1024
   for bad in ({"enabled": True, "dim": 100}, {"image_dim": 1024}, {"depth": 3}, {"num_blocks": 0}, {"mid": "both"},
               {"mid": "shared", "mid_dim": 2048}, {"mid": "merged"}, {"mid": "merged", "mid_dim": 100}, {"mid": "shared", "mid_blocks": 0},

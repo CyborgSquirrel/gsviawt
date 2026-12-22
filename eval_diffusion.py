@@ -302,6 +302,7 @@ class TrajectoryRecorder:
 def load_checkpoint(module, path):
   ckpt = torch.load(path, map_location="cpu", weights_only=False)
   train_gs.check_corrector_state(module.model, ckpt["state_dict"], path)   # (a clear message before the generic mismatch below)
+  train_gs.check_opacity_in_state(module.model, ckpt["state_dict"], path)
   missing, unexpected = module.load_state_dict(ckpt["state_dict"], strict=False)
   if missing or unexpected:
     raise SystemExit(f"{path}: state_dict mismatch: missing {missing[:5]}, unexpected {unexpected[:5]}")

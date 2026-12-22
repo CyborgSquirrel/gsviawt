@@ -1449,8 +1449,39 @@ SPLIT_BRANCHES = (
 )
 SPLIT_INDEX = tuple(c for _, chans in SPLIT_BRANCHES for c in chans)   # (16,): the branch outputs' x0 channels, concatenated
 SPLIT_BRANCH_CHANNELS = 4
+# diffusion.split_branches.opacity_in: the branches that predict the opacity (the default: all three of SPLIT_BRANCHES' opacity
+# branches, their mean the merged opacity); a branch without it has 3 channels (its input / readout slot 4 zero-padded / dropped)
+SPLIT_OPACITY_BRANCHES = tuple(n for n, chans in SPLIT_BRANCHES if _O in chans)   # ("offset", "colour", "scale")
 SPLIT_DEFAULTS = dict(enabled=False, dim=1024, num_blocks=9, image_dim=256,   # diffusion.split_branches without the key: off
-                      mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern="joint")
+                      mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern="joint",
+                      opacity_in=SPLIT_OPACITY_BRANCHES, opacity_loss_weight=1.0)
+
+
+def normalize_opacity_in(spec):
+  """diffusion.split_branches.opacity_in (None: the default, every opacity branch) -> a tuple in SPLIT_BRANCHES' order: a
+  non-empty subset of SPLIT_OPACITY_BRANCHES without repeats."""
+  if spec is None:
+    return SPLIT_OPACITY_BRANCHES
+  names = [spec] if isinstance(spec, str) else [str(n) for n in spec]
+  if not names or len(set(names)) != len(names) or set(names) - set(SPLIT_OPACITY_BRANCHES):
+    raise ValueError(f"diffusion.split_branches.opacity_in: a non-empty subset of {list(SPLIT_OPACITY_BRANCHES)} without repeats, "
+                     f"got {spec!r}")
+  return tuple(n for n in SPLIT_OPACITY_BRANCHES if n in names)
+
+
+def split_layout(opacity_in=SPLIT_OPACITY_BRANCHES):
+  """The split head's channel layout for opacity_in (normalized): (index, pad, opacity_names). index: the branch outputs' x0
+  channels, concatenated (SPLIT_INDEX for the default; 14 for opacity_in of one branch); pad (len(index),): each branch output's
+  place among the K * SPLIT_BRANCH_CHANNELS padded patch slots; opacity_names: the opacity predictions' branches, in index order."""
+  index, pad, names = [], [], []
+  for k, (name, chans) in enumerate(SPLIT_BRANCHES):
+    chans = tuple(c for c in chans if c != _O or name in opacity_in)
+    for i, c in enumerate(chans):
+      index.append(c)
+      pad.append(k * SPLIT_BRANCH_CHANNELS + i)
+      if c == _O:
+        names.append(name)
+  return tuple(index), tuple(pad), tuple(names)
 SPLIT_MIDS = ("none", "shared", "merged")
 # the branch blocks' attention kinds: joint = one softmax over every branch's kept tokens of the sample (K^2 N^2 pairs); branch = each
 # branch's tokens over that branch's tokens only (K N^2); patch = the K branch tokens of one kept patch over each other (K^2 per patch)
@@ -1475,8 +1506,10 @@ def split_attn_pattern(spec, n):
 
 def normalize_split_branches(s):
   """diffusion.split_branches (None or missing keys: the defaults, off) -> {"enabled", "dim", "num_blocks", "image_dim", "mid",
-  "in_blocks", "mid_blocks", "mid_dim", "out_blocks", "attn_pattern"} (attn_pattern: the branch blocks' kinds, a list; non-joint
-  kinds only with mid none). mid none: num_blocks branch blocks (in / mid / out_blocks, mid_dim not
+  "in_blocks", "mid_blocks", "mid_dim", "out_blocks", "attn_pattern", "opacity_in"} (attn_pattern: the branch blocks' kinds, a list;
+  non-joint kinds only with mid none; opacity_in: normalize_opacity_in's tuple; opacity_loss_weight: the weight of each opacity
+  branch output in the split x0 loss, whose divisor is then the sum of the channel weights: 1 = the plain mean over the branch
+  outputs; opacity_in [colour] + 3 = the default's form, (13 channels + 3 x the opacity) / 16). mid none: num_blocks branch blocks (in / mid / out_blocks, mid_dim not
   read); shared | merged: in_blocks branch blocks -> mid_blocks middle blocks -> out_blocks branch blocks (num_blocks not read);
   mid_dim: the middle's width (shared: null = dim, must equal it; merged: needed)."""
   s = {**SPLIT_DEFAULTS, **dict(s or {})}
@@ -1506,6 +1539,11 @@ def normalize_split_branches(s):
   out["attn_pattern"] = split_attn_pattern(spec if spec is None or isinstance(spec, str) else list(spec), n_branch)
   if out["mid"] != "none" and set(out["attn_pattern"]) - {"joint"}:
     raise ValueError(f"diffusion.split_branches.attn_pattern: non-joint kinds only with mid none, got {out['attn_pattern']}")
+  spec = s["opacity_in"]
+  out["opacity_in"] = normalize_opacity_in(spec if spec is None or isinstance(spec, str) else list(spec))
+  out["opacity_loss_weight"] = float(s["opacity_loss_weight"])
+  if not out["opacity_loss_weight"] > 0:
+    raise ValueError(f"diffusion.split_branches.opacity_loss_weight must be > 0, got {out['opacity_loss_weight']}")
   return out
 
 
@@ -1606,11 +1644,16 @@ class SplitBranchHead(nn.Module):
   The merged prediction (forward's default) puts every branch's channels in place; the opacity is the MEAN of the three branches'
   normalized opacity predictions (normalized x0 is affine in the logit: the mean of the logits). forward(..., branches=True) also
   returns the branch outputs (B, L, 16, H, W) in SPLIT_INDEX's channel order (each opacity on its own, for the x0 loss).
+  opacity_in (diffusion.split_branches.opacity_in; None: all three): the branches that predict the opacity. A branch without it has
+  3 channels: the weights stay (K, 4 patch^2, ...) / (K, D, 4 patch^2) (the same parameters as the default), its input's 4th slot
+  is zeros and its readout's 4th slot is dropped; the merged opacity is the mean over opacity_in's predictions (one: that one), the
+  branch outputs (B, L, len(self.split_index), H, W) in self.split_index's order (14 channels for one opacity branch). A non-default
+  opacity_in is in the state_dict (buffer "opacity_in_mask"): a checkpoint of another opacity_in is refused on load.
   Runs on packed rows always: pack None = every token kept (the dense case), one code path."""
 
   def __init__(self, feature_dim, num_layers, patch_size=14, dim=1024, num_blocks=9, image_dim=256, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
-               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None):
+               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None, opacity_in=None):
     super().__init__()
     if mid not in SPLIT_MIDS:
       raise ValueError(f"mid must be one of {SPLIT_MIDS}, got {mid!r}")
@@ -1625,9 +1668,20 @@ class SplitBranchHead(nn.Module):
     self.checkpoint_mid = True   # speedups.checkpoint_mid (set by GSDiffusionModel): False = the middle blocks never checkpointed
     self.noise_dim = SPLIT_BRANCH_CHANNELS * patch_size ** 2
     assert _O == 0 and sorted(set(SPLIT_INDEX)) == list(range(CHANNELS))
-    self._branch_index = list(SPLIT_INDEX)
-    self._opacity_at = tuple(j for j, c in enumerate(SPLIT_INDEX) if c == _O)                  # its 3 places among the 16
-    self._rest_at = tuple(SPLIT_INDEX.index(c) for c in range(1, CHANNELS))                    # channels 1..13's places
+    self.opacity_in = normalize_opacity_in(opacity_in)
+    self.split_index, pad, self.opacity_names = split_layout(self.opacity_in)  # the branch outputs' x0 channels (16 by default)
+    self.padded = len(self.split_index) < k * SPLIT_BRANCH_CHANNELS
+    # the K * 4 patch slots' x0 channels (CHANNELS: a zero channel appended to x_net, a 3-channel branch's 4th slot) and the branch
+    # outputs' places among them
+    slot = [CHANNELS] * (k * SPLIT_BRANCH_CHANNELS)
+    for j, c in zip(pad, self.split_index):
+      slot[j] = c
+    self._branch_index = slot
+    self._out_slots = list(pad)
+    self._opacity_at = tuple(j for j, c in enumerate(self.split_index) if c == _O)             # its places among the branch outputs
+    self._rest_at = tuple(self.split_index.index(c) for c in range(1, CHANNELS))               # channels 1..13's places
+    if self.opacity_in != SPLIT_OPACITY_BRANCHES:   # (the default's state_dict unchanged)
+      self.register_buffer("opacity_in_mask", self._opacity_mask(self.opacity_in))
     self.in_image_w, self.in_image_b = _linear_init(k, feature_dim, image_dim)
     self.in_noise_w, self.in_noise_b = _linear_init(k, self.noise_dim, self.dim - image_dim)
     self.branch_embed = nn.Parameter(0.02 * torch.randn(k, self.dim))
@@ -1673,6 +1727,21 @@ class SplitBranchHead(nn.Module):
       cos, sin = rope_cos_sin(grid, self.dim // self.num_heads)
       self._rope[key] = (cos.to(device), sin.to(device))
     return self._rope[key]
+
+  @staticmethod
+  def _opacity_mask(opacity_in):
+    return torch.tensor([n in opacity_in for n in SPLIT_OPACITY_BRANCHES], dtype=torch.uint8)
+
+  def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+    """Refuses a state_dict of another opacity_in (its buffer "opacity_in_mask"; none: the default), strict or not: the parameters
+    have the same shapes for every opacity_in."""
+    saved = state_dict.get(prefix + "opacity_in_mask")
+    saved = SPLIT_OPACITY_BRANCHES if saved is None else tuple(
+      n for n, m in zip(SPLIT_OPACITY_BRANCHES, saved.tolist()) if m)
+    if saved != self.opacity_in:
+      raise RuntimeError(f"{prefix or 'SplitBranchHead'}: the checkpoint's diffusion.split_branches.opacity_in is {list(saved)}, "
+                         f"this model's {list(self.opacity_in)} (the same parameter shapes, different heads): use the run's config")
+    super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
   def adaln(self, t, mid=False):
     """t (B, L) -> (K, B, L, 6, D), fp32 (autocast off, as DiffusionHead.adaln). mid: also the middle's (1, B, L, 6, mid_dim)
@@ -1722,7 +1791,7 @@ class SplitBranchHead(nn.Module):
 
   def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None, branches=False):
     """DiffusionHead.forward's arguments (hit: unused, accepted for the call's shape). branches: also return the branch outputs
-    (B, L, 16, H, W) (SPLIT_INDEX's channels)."""
+    (B, L, 16, H, W) (self.split_index's channels: SPLIT_INDEX by default, 14 for one opacity branch)."""
     if t.dim() != 2:
       raise ValueError(f"SplitBranchHead: t must be (B, L) (colour_noise joint), got {tuple(t.shape)}")
     b, l, p, _ = feats.shape
@@ -1735,6 +1804,8 @@ class SplitBranchHead(nn.Module):
     if pack is None or pack.T == 0:   # every token (nothing kept: the dense graph, a loss of 0 with zero gradients)
       pack = PackIndex(torch.ones(b, l, p, dtype=torch.bool, device=feats.device))
     # each branch's own channels' patch values: (K, B, L, P, 4 py px) -> the kept rows (K, T, 4 patch^2)
+    if self.padded:   # (opacity_in not every branch: a zero channel for the 3-channel branches' 4th slot)
+      x_net = torch.cat([x_net, x_net.new_zeros(x_net[:, :, :1].shape)], dim=2)
     xb = x_net[:, :, self._branch_index].reshape(b, l, self.k, SPLIT_BRANCH_CHANNELS, *x_net.shape[-2:])
     patches = rearrange(xb, "b l k c (h py) (w px) -> b l (h w) k (c py px)", py=self.patch_size, px=self.patch_size)
     rows_f, rows_x = pack.gather(feats), pack.gather(patches).transpose(0, 1)                # (T, F), (K, T, 4 patch^2)
@@ -1772,8 +1843,13 @@ class SplitBranchHead(nn.Module):
     grid = int(round(p ** 0.5))
     y = pack.scatter(y.transpose(0, 1))                                                      # (B, L, P, K, 4 patch^2)
     y = rearrange(y, "b l (h w) k (c py px) -> b l (k c) (h py) (w px)", h=grid, w=grid, py=self.patch_size, px=self.patch_size)
-    # the merged 14 channels: the opacity the mean of its three predictions, every other channel its one branch's
-    merged = torch.cat([y[:, :, list(self._opacity_at)].mean(2, keepdim=True), y[:, :, list(self._rest_at)]], dim=2)
+    if self.padded:   # the 3-channel branches' 4th readout slot dropped
+      y = y[:, :, self._out_slots]
+    # the merged 14 channels: the opacity the mean of its predictions (three by default; one: that one), every other channel its
+    # one branch's
+    opac = y[:, :, list(self._opacity_at)]
+    opac = opac.mean(2, keepdim=True) if len(self._opacity_at) > 1 else opac
+    merged = torch.cat([opac, y[:, :, list(self._rest_at)]], dim=2)
     return (merged, y) if branches else merged
 
 
@@ -1913,6 +1989,14 @@ class GSDiffusionModel(nn.Module):
     self.backbone = hydra.utils.instantiate(cfg.model.backbone)
     split = normalize_split_branches(d.get("split_branches"))   # (configs without the key: off, the single trunk)
     self.split_branches = split["enabled"]
+    # the split heads' (denoiser's and corrector's) branch outputs: their x0 channels (SPLIT_INDEX by default; opacity_in of one
+    # branch: 14) and the opacity predictions' places among them with their loss parts' names ("opacity_<branch>")
+    self.split_index, _, names = split_layout(split["opacity_in"])
+    self.split_opacity_parts = tuple((j, f"opacity_{n}") for j, n in zip(
+      (j for j, c in enumerate(self.split_index) if c == _O), names))
+    # split_branches.opacity_loss_weight != 1: the split x0 loss's per-channel weights (C_br,) and their sum (the divisor); None: 1
+    w = split["opacity_loss_weight"]
+    self.split_loss_w = None if w == 1.0 else torch.tensor([w if c == _O else 1.0 for c in self.split_index])
     if self.split_branches:
       bad = {k: v for k, v in (("attention", str(d.get("attention", "frame_ray_global"))), ("film", str(d.get("film", "frame"))),
                                ("readout", str(d.get("readout", "linear"))), ("mask_attn.mode", self.mask_attn),
@@ -1928,7 +2012,7 @@ class GSDiffusionModel(nn.Module):
         image_dim=split["image_dim"], img_token_scale=float(d.img_token_scale),
         checkpoint_activations=bool(d.get("checkpoint_activations", False)),
         layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
-        attn_pattern=split["attn_pattern"],
+        attn_pattern=split["attn_pattern"], opacity_in=split["opacity_in"],
         **({} if split["mid"] == "none" else {k: split[k] for k in ("mid", "in_blocks", "mid_blocks", "mid_dim", "out_blocks")}))
     else:
       self.head = DiffusionHead(
@@ -1959,7 +2043,7 @@ class GSDiffusionModel(nn.Module):
             image_dim=split["image_dim"], img_token_scale=float(d.img_token_scale),
             checkpoint_activations=bool(d.get("checkpoint_activations", False)),
             layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
-            **corrector_split_layout(split, self.corrector_cfg["split"]))
+            opacity_in=split["opacity_in"], **corrector_split_layout(split, self.corrector_cfg["split"]))
       else:
         with torch.random.fork_rng(devices=[]):
           self.corrector = DiffusionHead(
@@ -2054,14 +2138,14 @@ class GSDiffusionModel(nn.Module):
     input is x0_prev (detached: no gradient into what produced it) at the valid slots and the noise eps at the invalid ones -- the
     slots' handling of the denoiser's input; the same timesteps t, packing, condition and hit mask as the denoiser's call.
     corrector.residual: x0_prev + the head's output (zero-initialized: the identity at init) instead of the output itself.
-    branches (split_branches models; training_loss): (the merged prediction, the branch outputs (B, L, 16, H, W) in SPLIT_INDEX's
+    branches (split_branches models; training_loss): (the merged prediction, the branch outputs (B, L, 16, H, W) in split_index's
     channel order; residual: x0_prev's channels added to each branch's, so the merged = the mean of the branches' as without)."""
     x0_prev = x0_prev.detach().to(eps.dtype)
     x_in = a * x0_prev + (1 - a) * eps
     if branches:
       out, out_br = self.corrector(feats, x_in, t, pack, uncond=uncond, branches=True)
       if self.corrector_cfg["residual"]:
-        return x0_prev + out, x0_prev[:, :, list(SPLIT_INDEX)] + out_br
+        return x0_prev + out, x0_prev[:, :, list(self.split_index)] + out_br
       return out, out_br
     out = self._head(feats, x_in, t, pack, uncond, hit=hit, head=self.corrector)
     return x0_prev + out if self.corrector_cfg["residual"] else out
@@ -2238,9 +2322,10 @@ class GSDiffusionModel(nn.Module):
       return self._training_loss_fast(feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss)
     valid = a_loss.sum().clamp_min(1)
     if self.split_branches:   # every branch on its own channels (each opacity on its own): the mean over the 16 predicted channels
+      idx = self.split_index                                                          # (16 | opacity_in of one branch: 14)
       x0_hat, x0_br = self.head(feats, x_net, t_head, self.pack(hit), uncond=uncond, branches=True)
-      err_br = (x0_br.float() - x0[:, :, list(SPLIT_INDEX)]).square()                 # (B, L, 16, H, W)
-      loss = (err_br * a_loss).sum() / (valid * len(SPLIT_INDEX))
+      err_br = (x0_br.float() - x0[:, :, list(idx)]).square()                         # (B, L, 16, H, W)
+      loss = self._split_loss(err_br * a_loss, valid)
       err = (x0_hat.float() - x0).square()                                            # the merged prediction's: the parts below
     else:
       x0_hat = self._head(feats, x_net, t_head, self.pack(hit), uncond, hit=hit)
@@ -2249,7 +2334,7 @@ class GSDiffusionModel(nn.Module):
     with torch.no_grad():
       parts, counts = {}, {}
       if self.split_branches:   # the merged prediction's x0 loss (what a single trunk's loss/x0 is) and each branch's opacity
-        self._split_parts(err, err_br, a_loss, valid, parts, counts)
+        self._split_parts(err, err_br, a_loss, valid, parts, counts, self.split_opacity_parts)
       if drop is not None:
         parts["cond_drop"] = drop
         for name, sel in (("cond_kept", ~drop), ("cond_dropped", drop)):
@@ -2265,11 +2350,12 @@ class GSDiffusionModel(nn.Module):
     if corrector:
       if self.split_branches:   # C's loss of D's form: every branch on its own channels, the mean over the 16 predicted channels
         x0_c, x0_c_br = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit, branches=True)
-        err_c_br = (x0_c_br.float() - x0[:, :, list(SPLIT_INDEX)]).square()
+        cidx = self.split_index
+        err_c_br = (x0_c_br.float() - x0[:, :, list(cidx)]).square()
         err_c = (x0_c.float() - x0).square()
-        corr = {"loss": (err_c_br * a_loss).sum() / (valid * len(SPLIT_INDEX)), "parts": {}, "counts": {}, "x0_hat": x0_c}
+        corr = {"loss": self._split_loss(err_c_br * a_loss, valid), "parts": {}, "counts": {}, "x0_hat": x0_c}
         with torch.no_grad():
-          self._split_parts(err_c, err_c_br, a_loss, valid, corr["parts"], corr["counts"])
+          self._split_parts(err_c, err_c_br, a_loss, valid, corr["parts"], corr["counts"], self.split_opacity_parts)
       else:
         x0_c = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit)
         err_c = (x0_c.float() - x0).square()
@@ -2296,10 +2382,11 @@ class GSDiffusionModel(nn.Module):
     def losses(pred, pred_br):
       """(loss with its graph, S (B, L, C) no graph, Sbr (B, L, 16) no graph or None)."""
       if self.split_branches:
-        sbr = ((pred_br.float() - x0[:, :, list(SPLIT_INDEX)]).square() * a_loss).sum((3, 4))
+        idx = self.split_index
+        sbr = ((pred_br.float() - x0[:, :, list(idx)]).square() * a_loss).sum((3, 4))
         with torch.no_grad():
           S = ((pred.float() - x0).square() * a_loss).sum((3, 4))
-        return sbr.sum() / (valid * len(SPLIT_INDEX)), S, sbr.detach()
+        return self._split_loss(sbr, valid), S, sbr.detach()
       sg = ((pred.float() - x0).square() * a_loss).sum((3, 4))
       return sg.sum() / (valid * CHANNELS), sg.detach(), None
 
@@ -2310,7 +2397,7 @@ class GSDiffusionModel(nn.Module):
     loss, S, Sbr = losses(x0_hat, x0_br)
     parts, counts = {}, {}
     with torch.no_grad():
-      self._parts_from_sums(S, Sbr, nbl, valid, tl, parts, counts, drop=drop)
+      self._parts_from_sums(S, Sbr, nbl, valid, tl, parts, counts, drop=drop, opacity_parts=self.split_opacity_parts)
       if self.fill_nohit:   # diffusion.fill nohit: training_loss's x0_hit (the x0 loss over the hit slots alone), from its own sums
         ah = hit[:, :, None].to(S.dtype)
         sh = ((x0_hat.float() - x0).square() * ah).sum((3, 4))                       # (B, L, C)
@@ -2325,24 +2412,32 @@ class GSDiffusionModel(nn.Module):
       c_loss, c_S, c_Sbr = losses(x0_c, x0_c_br)
       corr = {"loss": c_loss, "parts": {}, "counts": {}, "x0_hat": x0_c}
       with torch.no_grad():
-        self._parts_from_sums(c_S, c_Sbr, nbl, valid, tl, corr["parts"], corr["counts"])
+        self._parts_from_sums(c_S, c_Sbr, nbl, valid, tl, corr["parts"], corr["counts"], opacity_parts=self.split_opacity_parts)
       extra = (corr,)
     if return_pred:
       return (loss, parts, counts, x0_hat, t) + extra
     return (loss, parts, counts) + extra
 
+  def _split_loss(self, e, valid):
+    """The split x0 loss from the masked squared errors e (B, L, C_br, ...) of the branch outputs: their mean over the valid slots and
+    the C_br channels; split_branches.opacity_loss_weight != 1: the opacity channels weighted, divided by the weights' sum."""
+    if self.split_loss_w is None:
+      return e.sum() / (valid * len(self.split_index))
+    w = self.split_loss_w.to(e.device)
+    per = e.sum([d for d in range(e.dim()) if d != 2])                              # (C_br,)
+    return (per * w).sum() / (valid * w.sum())
+
   @staticmethod
-  def _parts_from_sums(S, Sbr, nbl, valid, tl, parts, counts, drop=None):
+  def _parts_from_sums(S, Sbr, nbl, valid, tl, parts, counts, drop=None, opacity_parts=None):
     """_split_parts (Sbr given) + the condition-dropout parts (drop given) + _x0_parts, in that order, from the per-(volume, layer,
-    channel) masked sums S (B, L, C) / Sbr (B, L, 16), the valid slots per layer nbl (B, L) and the layers' t tl (B, L)."""
+    channel) masked sums S (B, L, C) / Sbr (B, L, 16), the valid slots per layer nbl (B, L) and the layers' t tl (B, L).
+    opacity_parts: the model's split_opacity_parts (needed with Sbr)."""
     if Sbr is not None:
       parts["merged"] = (S.sum() / (valid * CHANNELS)).detach()
       counts["merged"] = valid
-      for j, c in enumerate(SPLIT_INDEX):
-        if c == X0_SLICES["opacity"].start:
-          name = f"opacity_{SPLIT_BRANCHES[j // SPLIT_BRANCH_CHANNELS][0]}"
-          parts[name] = (Sbr[:, :, j].sum() / valid).detach()
-          counts[name] = valid
+      for j, name in opacity_parts:
+        parts[name] = (Sbr[:, :, j].sum() / valid).detach()
+        counts[name] = valid
     s_bl = S.sum(2)                                                                  # (B, L)
     if drop is not None:
       parts["cond_drop"] = drop
@@ -2360,16 +2455,15 @@ class GSDiffusionModel(nn.Module):
       parts[name] = ((s_bl * m).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
 
   @staticmethod
-  def _split_parts(err, err_br, a, valid, parts, counts):
+  def _split_parts(err, err_br, a, valid, parts, counts, opacity_parts):
     """training_loss's split_branches parts: the merged prediction's x0 loss ("merged", from err (B, L, C, H, W)) and each branch's
-    own opacity's ("opacity_<branch>", from the branch errors err_br (B, L, 16, H, W)), over the valid slots a, into parts / counts."""
+    own opacity's ("opacity_<branch>" of opacity_parts = the model's split_opacity_parts, from the branch errors err_br (B, L, 16, H, W)), over
+    the valid slots a, into parts / counts."""
     parts["merged"] = ((err * a).sum() / (valid * CHANNELS)).detach()
     counts["merged"] = valid
-    for j, c in enumerate(SPLIT_INDEX):
-      if c == X0_SLICES["opacity"].start:
-        name = f"opacity_{SPLIT_BRANCHES[j // SPLIT_BRANCH_CHANNELS][0]}"
-        parts[name] = ((err_br[:, :, j] * a[:, :, 0]).sum() / valid).detach()
-        counts[name] = valid
+    for j, name in opacity_parts:
+      parts[name] = ((err_br[:, :, j] * a[:, :, 0]).sum() / valid).detach()
+      counts[name] = valid
 
   @staticmethod
   def _x0_parts(err, a, valid, t5, parts, counts):
