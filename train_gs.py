@@ -123,12 +123,12 @@ def x0_fill(cfg):
   return gs_fill.normalize_fill(OmegaConf.to_container(f) if f is not None else None)
 
 
-def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.5, freed_opacity="off"):
+def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.5, freed_opacity="off", off=gs_fill.OFF_LOGIT):
   """diffusion.fill on the device: a batch whose items the loader left unfilled ("fill_pending": GridTargetDataset with
   fill_in_loader False) gets its x0_raw filled here (gs_fill.fill_x0 per volume, on the half-precision x0 the loader ships ->
   float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged. method nearest: all
   volumes' maps in one fill_x0 call (every map is filled on its own: the per-volume result); method mix: the same, with align and
-  mix_alpha. align: gs_fill.quat_align. freed_opacity: diffusion.fill.freed_opacity (fill_x0's)."""
+  mix_alpha. align: gs_fill.quat_align. freed_opacity: diffusion.fill.freed_opacity (fill_x0's). off: gs_fill.off_value."""
   if "fill_pending" not in batch:
     return batch
   batch.pop("fill_pending")
@@ -139,11 +139,11 @@ def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.
     b, c, l, h, w = x0.shape
     flat = lambda m: m.to(device).reshape(b * l, h, w)
     out = gs_fill.fill_x0(x0.transpose(0, 1).reshape(c, b * l, h, w), flat(hit), None if free is None else flat(free), nohit,
-                          method=method, align=align, mix_alpha=mix_alpha, freed_opacity=freed_opacity)
+                          method=method, align=align, mix_alpha=mix_alpha, freed_opacity=freed_opacity, off=off)
     batch["x0_raw"] = out.reshape(c, b, l, h, w).transpose(0, 1).contiguous()
     return batch
   batch["x0_raw"] = torch.stack([gs_fill.fill_x0(x0[i], hit[i].to(device), None if free is None else free[i].to(device), nohit,
-                                                 method=method, align=align, freed_opacity=freed_opacity)
+                                                 method=method, align=align, freed_opacity=freed_opacity, off=off)
                                  for i in range(x0.shape[0])])
   return batch
 
@@ -494,7 +494,7 @@ def render_x0_batched(model, batch, x0_hat, rvi, device, dead=None):
   if floor is not None:
     floor = {**floor, "anchor_z": floor["anchor_z"][bi, li, yi, xi][:, None, :, None]}
   g = gs_diffusion.decode_x0(rows.transpose(1, 2)[:, None, :, :, None], model.x0_mean, model.x0_std, model.x0_lo, model.x0_hi,
-                             clamp=model.decode_clamp, floor=floor)
+                             clamp=model.decode_clamp, floor=floor, opacity_form=model.opacity_form, opacity_eps=model.opacity_eps)
   g = {k: v[:, 0, :, :, 0].transpose(1, 2) for k, v in g.items()}                 # (B, Nmax, c)
   if "sh_rest" in g:
     raise ValueError("speedups.batched_photom: only max_sh_degree 0 (the diffusion decode has no sh_rest)")
@@ -939,7 +939,8 @@ class GSLightningModule(pl.LightningModule):
           f"{saved['scale_order']} diffusion.scale_encoding.scale_floor_px={saved['scale_floor_px'] if saved['scale_floor_px'] is not None else 'null'}"
           f" diffusion.scale_encoding.scale_floor_mode={saved['scale_floor_mode']} diffusion.scale_encoding.rot_form={saved['rot_form']}"
           f" diffusion.scale_encoding.empty_opacity={saved['empty_opacity'] if saved['empty_opacity'] is not None else 'null'}"
-          f" diffusion.scale_encoding.empty_form={saved['empty_form']}")
+          f" diffusion.scale_encoding.empty_form={saved['empty_form']} diffusion.scale_encoding.opacity_form={saved['opacity_form']}"
+          f" diffusion.scale_encoding.opacity_eps={saved['opacity_eps']}")
       saved_d = gs_diffusion.normalize_dead_slots(checkpoint.get("x0_dead_slots"))   # (checkpoints before it: off)
       now_d = dead_slots(self.cfg)
       if saved_d != now_d:
@@ -1044,7 +1045,8 @@ class GSLightningModule(pl.LightningModule):
       gen = gs_pointdrop.generator_for(self.device, seed, self.global_step)                          # the fill (the removed slots
       batch = gs_pointdrop.point_drop_batch(batch, point_drop_cfg(self.cfg), gen)                     # are filled as no-hit ones)
     if isinstance(batch, dict) and "fill_pending" in batch:
-      batch = fill_batch(batch, self.device, *fill_args(self.cfg), freed_opacity=x0_fill(self.cfg)["freed_opacity"])
+      batch = fill_batch(batch, self.device, *fill_args(self.cfg), freed_opacity=x0_fill(self.cfg)["freed_opacity"],
+                         off=gs_fill.off_value(x0_encoding(self.cfg)))
     if timing:   # logged every 200 batches
       torch.cuda.synchronize()
       self._fill_t = getattr(self, "_fill_t", []) + [time.perf_counter() - t0]

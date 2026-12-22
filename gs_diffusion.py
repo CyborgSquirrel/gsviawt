@@ -4,7 +4,7 @@ The data are fit_3dgs.py `gaussian_layout=layered` fits, one finalized grid .h5 
 finalize_fit_dataset.py: `mesh<M>_view<V>.h5`, (H, W, 6, .) arrays, NaN where a slot has no Gaussian). Gaussian POSITIONS come
 from the source view's point cloud (the depth peel, as everywhere in train_gs.py); the model generates, per slot, 14 channels
 (CHANNELS), normalized per channel (x0):
-    opacity (1)   logit, clamped to +-7
+    opacity (1)   logit, clamped to +-7 (diffusion.scale_encoding.opacity_form: or sqrt / softlogit of its sigmoid)
     scale (3)     log of the absolute size
     rotation (4)  unit quaternion in the source camera frame, sign canonicalized (w >= 0)
     sh_dc (3)     (rgb - 0.5) / SH_C0 (degree-0 colour, what the head's sh_dc means)
@@ -44,6 +44,7 @@ from torch.utils.data import Dataset
 from diffusion_schedule import LayerAwareSchedule, normalize_colour_noise, sample_colour_geo
 # the x0 layout, SH_C0 and quat_forms live in gaussians.py (re-exported here: gs_diffusion.CHANNELS, gs_diffusion.SCALE, ...)
 from gaussians import SH_C0, X0_CHANNELS, X0_DIMS, X0_FIELDS, X0_SLICES, quat_forms  # noqa: F401
+from gaussians import OPACITY_FORMS, opacity_decode, opacity_from_logit, opacity_off_value
 import gs_dataset
 from gs_dataset import OPENGL_TO_OPENCV, rotate_quats_wxyz
 from gs_decoder import AttentionBlock, apply_rope, rope_cos_sin
@@ -87,7 +88,8 @@ def sort_scale_axes(scale, quat):
 
 
 ENCODING_DEFAULTS = dict(scale_order="keep", scale_floor_px=None, scale_floor_mode="max", rot_form="keep",
-                         empty_opacity=None, empty_form="footprint")   # what a config without the key means
+                         empty_opacity=None, empty_form="footprint",   # what a config without the key means
+                         opacity_form="logit", opacity_eps=0.02)        # (opacity_eps: softlogit's only)
 SCALE_ORDERS = ("keep", "sorted", "random")
 ROT_FORMS = ("keep", "canonical", "random", "bk")   # bk: gs_rotfix (neighbour-consistent versions, precomputed picks)
 SCALE_FLOOR_MODES = ("max", "add")
@@ -123,6 +125,13 @@ def normalize_encoding(encoding):
     raise ValueError(f"empty_form must be one of {EMPTY_FORMS}, got {e['empty_form']!r}")
   if e["empty_opacity"] is not None and e["empty_form"] in ("floor", "floor_size") and e["scale_floor_px"] is None:
     raise ValueError(f"empty_form {e['empty_form']} needs scale_floor_px")
+  if e["opacity_form"] not in OPACITY_FORMS:
+    raise ValueError(f"opacity_form must be one of {OPACITY_FORMS}, got {e['opacity_form']!r}")
+  e["opacity_eps"] = float(e["opacity_eps"])
+  if not 0 < e["opacity_eps"] < 0.5:
+    raise ValueError(f"opacity_eps must be in (0, 0.5), got {e['opacity_eps']!r}")
+  if e["opacity_form"] != "logit" and e["empty_opacity"] is not None:
+    raise ValueError(f"opacity_form {e['opacity_form']}: not with empty_opacity (the empty Gaussians' rows are written as logits)")
   return e
 
 
@@ -141,7 +150,8 @@ def set_rot_form(q, rot_form, rng=None):
 
 
 def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="keep", rng=None, scale_sort=None,
-                scale_floor_mode="max", empty_opacity=None, empty_form="footprint", rows=False, rot_pick=None):
+                scale_floor_mode="max", empty_opacity=None, empty_form="footprint", rows=False, rot_pick=None,
+                opacity_form="logit", opacity_eps=0.02):
   """The grid's Gaussians as raw (un-normalized) x0 channels, (CHANNELS, L, H, W) float32, zero at the slots without a Gaussian.
   rows: only the valid slots' values instead, (N, CHANNELS) float32 in np.nonzero(valid) order (the dense x0's values there, bit for
   bit: the dense one is these scattered into zeros).
@@ -167,10 +177,16 @@ def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="k
   fitted, invisible-but-arbitrary parameters; the slot stays valid (the hit mask is the point cloud's). null: off.
   empty_form: the empty Gaussian's opacity and size -- footprint (as above) | floor (opacity at the logit clamp, -OPACITY_LOGIT_CLAMP;
   every axis exactly at the scale floor, scale_floor_px of a pixel at its depth) | floor_size (the floor's size, the footprint form's
-  opacity empty_opacity / 2)."""
+  opacity empty_opacity / 2).
+  opacity_form (gaussians.opacity_from_logit): the opacity channel is logit (the logit clipped at 1e-6 and clamped to
+  +-OPACITY_LOGIT_CLAMP, as always) | sqrt (sqrt of that logit's sigmoid) | softlogit (logit(opacity_eps + (1 - 2 opacity_eps) a) of
+  it): every form stores the same (clamped) opacities; decode_x0 inverts it (gaussians.opacity_decode). Not with empty_opacity."""
   # scale_order None: keep, or the legacy flag's choice; both given must agree
   e = normalize_encoding({**({"scale_order": scale_order} if scale_order is not None else {}), "scale_floor_px": scale_floor_px,
-                          "scale_floor_mode": scale_floor_mode, "rot_form": rot_form, **({"scale_sort": scale_sort} if scale_sort is not None else {})})
+                          "scale_floor_mode": scale_floor_mode, "rot_form": rot_form, **({"scale_sort": scale_sort} if scale_sort is not None else {}),
+                          "opacity_form": opacity_form, "opacity_eps": opacity_eps})
+  if e["opacity_form"] != "logit" and empty_opacity is not None:
+    raise ValueError(f"opacity_form {e['opacity_form']}: not with empty_opacity (the empty Gaussians' rows are written as logits)")
   scale_order, rot_form = e["scale_order"], e["rot_form"]
   if "random" in (scale_order, rot_form) and rng is None:
     rng = np.random.default_rng()
@@ -221,6 +237,7 @@ def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="k
 
   opacity = np.clip(take("gaussian_opacities"), 1e-6, 1 - 1e-6)
   opacity = np.clip(np.log(opacity / (1 - opacity)), -OPACITY_LOGIT_CLAMP, OPACITY_LOGIT_CLAMP)
+  opacity = opacity_from_logit(opacity, e["opacity_form"], e["opacity_eps"])   # (logit: the same array)
   if floor is not None and scale_floor_mode == "add":   # (after the sort: the excess has the axes' order, the floor is per Gaussian)
     scales = np.maximum(scales - floor, FLOOR_ADD_EPS * floor)
   scale = np.log(np.maximum(scales, 1e-8))
@@ -405,7 +422,7 @@ def format_projection(mean, std, hit, anchor_z, fx, scale_sort=False, scale_floo
 DECODE_CLAMPS = ("channel", "scale")
 
 
-def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None):
+def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None, opacity_form="logit", opacity_eps=0.02):
   """Normalized x0 (B, L, CHANNELS, H, W) -> the Gaussian dict flatten_gaussians reads (gs_decoder.activate_gaussians' layout).
   lo / hi (CHANNELS,): the range of every channel in the training grids (an unbounded exp(scale) of a half-trained sampler would
   otherwise become a scene-sized Gaussian). clamp (diffusion.decode_clamp): channel = every channel clamped into its own range;
@@ -413,7 +430,8 @@ def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None):
   per-axis range would cut an axis written into the "wrong" channel), every other channel unclamped (as gs_decoder's head).
   A clamped value has no gradient. floor (scale_floor_mode add; GSDiffusionModel.floor_context): {"px": scale_floor_px, "anchor_z"
   (B, L, H, W), "fx" (B,)}: scale = floor + exp(channel), the floor scale_floor_px pixel footprints at the Gaussian's mean depth
-  (anchor + offset z, as encode_grid's), raw_scale its log."""
+  (anchor + offset z, as encode_grid's), raw_scale its log. opacity_form / opacity_eps (diffusion.scale_encoding's): the opacity
+  channel's form, decoded after the clamp (gaussians.opacity_decode; logit: sigmoid, as always)."""
   raw = x0 * std[None, None, :, None, None] + mean[None, None, :, None, None]
   if lo is not None:
     if clamp == "scale":
@@ -430,7 +448,7 @@ def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None):
     size = size + float(floor["px"]) * z.clamp_min(1e-3) / floor["fx"].to(raw)[:, None, None, None, None]
     scale = torch.log(size)
   return {
-    "opacity": torch.sigmoid(opacity),
+    "opacity": opacity_decode(opacity, opacity_form, opacity_eps),
     "raw_scale": scale,
     "scale": size,
     "rotation": F.normalize(rotation + 1e-6, dim=2),
@@ -648,7 +666,8 @@ class GridTargetDataset(Dataset):
     if self.fill["mode"] == "on":   # diffusion.fill: the free slots, then the slots without a hit (gs_fill)
       ref = self.grid_index[item["source_view"]]
       if self.fill_in_loader:
-        x0 = gs_fill.apply_fill(x0, grid, item["source"]["hit"].numpy(), self.fill, ref, align=gs_fill.quat_align(self.encoding))
+        x0 = gs_fill.apply_fill(x0, grid, item["source"]["hit"].numpy(), self.fill, ref, align=gs_fill.quat_align(self.encoding),
+                                off=gs_fill.off_value(self.encoding))
       else:
         item["fill_pending"] = True
         free = gs_fill.free_dense(grid, self.fill, ref)
@@ -729,6 +748,7 @@ def encoding_tag(encoding):
                    if e["scale_floor_px"] is not None else [])
   parts += [f"rot{e['rot_form']}"] if e["rot_form"] != "keep" else []
   parts += [f"empty{float(e['empty_opacity']):g}" + {"footprint": "", "floor": "floor", "floor_size": "floorsize"}[e["empty_form"]]] if e["empty_opacity"] is not None else []
+  parts += {"logit": [], "sqrt": ["opsqrt"], "softlogit": [f"opsoft{e['opacity_eps']:g}"]}[e["opacity_form"]]
   return "_".join(parts)
 
 
@@ -835,7 +855,8 @@ def finish_moments(p, device):
   free = torch.zeros_like(hit)
   free[li, yi, xi] = torch.as_tensor(p["free_rows"])
   x0 = gs_fill.fill_x0(x0.to(device), hit, free, nohit=False, method=p["method"], align=p["align"],
-                       mix_alpha=p.get("mix_alpha", 0.5), freed_opacity=p.get("freed_opacity", "off")).cpu()
+                       mix_alpha=p.get("mix_alpha", 0.5), freed_opacity=p.get("freed_opacity", "off"),
+                       off=p.get("off", gs_fill.OFF_LOGIT)).cpu()
   moments = _moments_of(x0, hit)
   _save_moments(p["cache"], p["stamp"], moments)
   return moments
@@ -872,12 +893,13 @@ def _grid_moments(dataset, i, path, cache_dir, defer=False):
                        rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
     return {"rows": rows, "idx": grid.idx, "shape": grid.valid.shape, "free_rows": gs_fill.free_rows(grid, fill, path),
             "method": fill["method"], "mix_alpha": fill["mix_alpha"], "freed_opacity": fill["freed_opacity"],
-            "align": gs_fill.quat_align(dataset.encoding), "cache": cache,
+            "align": gs_fill.quat_align(dataset.encoding), "off": gs_fill.off_value(dataset.encoding), "cache": cache,
             "stamp": stamp}
   x0 = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])),
                    rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
   if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill: the freed hit slots' values (nohit alone: no hit slot changes)
-    x0 = gs_fill.apply_fill(x0, grid, hit.numpy(), {**fill, "nohit": False}, path, align=gs_fill.quat_align(dataset.encoding))
+    x0 = gs_fill.apply_fill(x0, grid, hit.numpy(), {**fill, "nohit": False}, path, align=gs_fill.quat_align(dataset.encoding),
+                            off=gs_fill.off_value(dataset.encoding))
   moments = _moments_of(torch.from_numpy(x0), hit)
   _save_moments(cache, stamp, moments)
   return moments
@@ -1960,6 +1982,8 @@ class GSDiffusionModel(nn.Module):
   phase = 1   # diffusion.schedule.phase (set in __init__)
   decode_clamp = "channel"   # diffusion.decode_clamp (set in __init__)
   floor_add_px = None        # diffusion.scale_encoding.scale_floor_px with scale_floor_mode add (set in __init__): the decode adds it
+  opacity_form = "logit"     # diffusion.scale_encoding.opacity_form / opacity_eps (set in __init__): the decode inverts it
+  opacity_eps = 0.02
   token_drop = "none"        # diffusion.token_drop (set in __init__)
   fill_nohit = False         # diffusion.fill nohit (set in __init__)
   fill_loss_hit = False      # diffusion.fill loss hit: the x0 loss over the hit slots only (the filled ones input only)
@@ -2071,6 +2095,7 @@ class GSDiffusionModel(nn.Module):
     enc = normalize_encoding(dict(d.scale_encoding) if d.get("scale_encoding") is not None else None)
     self.floor_add_px = (float(enc["scale_floor_px"]) if enc["scale_floor_mode"] == "add" and enc["scale_floor_px"] is not None
                          else None)
+    self.opacity_form, self.opacity_eps = enc["opacity_form"], enc["opacity_eps"]   # the x0 opacity channel's form (decode)
     if self.decode_clamp not in DECODE_CLAMPS:
       raise SystemExit(f"diffusion.decode_clamp must be one of {DECODE_CLAMPS}, got {self.decode_clamp!r}")
     fixed_t = d.schedule.get("fixed_t")
@@ -2778,7 +2803,8 @@ class GSDiffusionModel(nn.Module):
     with scale_floor_mode add)."""
     if self.floor_add_px is not None and floor is None:
       raise ValueError("scale_floor_mode add: decode needs the floor context (GSDiffusionModel.floor_context)")
-    return decode_x0(x0.float(), self.x0_mean, self.x0_std, self.x0_lo, self.x0_hi, clamp=self.decode_clamp, floor=floor)
+    return decode_x0(x0.float(), self.x0_mean, self.x0_std, self.x0_lo, self.x0_hi, clamp=self.decode_clamp, floor=floor,
+                     opacity_form=self.opacity_form, opacity_eps=self.opacity_eps)
 
   def forward(self, inputs):
     image, hit, seeds, floor = inputs

@@ -282,7 +282,8 @@ class TrajectoryRecorder:
   def save(self, path, dtype, meta):
     """path (.npz): x_t (steps + 1, B, N, C) and x0_hat (steps, B, N, C) in `dtype` (normalized; x0_hat[k] predicted from x_t[k] at
     t[k]), t (steps + 1, L) float32 (every layer's schedule t of x_t[k]), hit (L, H, W) bool, xyz_cam (N, 3) float32 (the slots'
-    depth-peel anchors: means = xyz_cam + the decoded offset), x0_mean / x0_std / x0_lo / x0_hi (C,) float32 + decode_clamp (decode:
+    depth-peel anchors: means = xyz_cam + the decoded offset), x0_mean / x0_std / x0_lo / x0_hi (C,) float32 + decode_clamp +
+    opacity_form / opacity_eps (decode:
     gs_diffusion.decode_x0 of the slots as (1, 1, C, N, 1)), floor_anchor_z (N,) / floor_fx / floor_px (only with a floor), sh_degree,
     dtype, meta (a JSON string)."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -291,7 +292,8 @@ class TrajectoryRecorder:
            "t": torch.stack(self.t).numpy().astype(np.float32), "hit": sel.numpy(),
            "xyz_cam": self.batch["source"]["xyz_cam"][0][sel].float().numpy(),
            **{k: getattr(m, k).float().cpu().numpy() for k in ("x0_mean", "x0_std", "x0_lo", "x0_hi")},
-           "decode_clamp": np.array(m.decode_clamp), "sh_degree": np.int64(m.max_sh_degree), "dtype": np.array(str(np.dtype(dtype))),
+           "decode_clamp": np.array(m.decode_clamp), "opacity_form": np.array(m.opacity_form),
+           "opacity_eps": np.float64(m.opacity_eps), "sh_degree": np.int64(m.max_sh_degree), "dtype": np.array(str(np.dtype(dtype))),
            "meta": np.array(json.dumps(meta))}
     if self.floor is not None:
       out.update(floor_anchor_z=self.floor["anchor_z"][0].cpu()[sel].numpy(), floor_fx=np.float32(self.floor["fx"][0]),

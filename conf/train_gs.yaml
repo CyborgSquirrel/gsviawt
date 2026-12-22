@@ -567,6 +567,12 @@ diffusion:
     empty_form: footprint      # the empty Gaussian: footprint (as above) | floor (opacity logit at the clamp -7, every axis exactly at
                                # the scale floor: scale_floor_px of a pixel at its depth)
                                # | floor_size (every axis at the scale floor as floor, the opacity as footprint: empty_opacity/2)
+    opacity_form: logit        # the opacity channel (of the fitted opacity a, after the +-7 logit clamp): logit (as always) | sqrt
+                               # (sqrt(a); decode clamp(x, 0, 1)^2) | softlogit (logit(eps + (1 - 2 eps) a); decode (sigmoid(x) - eps) /
+                               # (1 - 2 eps) clamped to [0, 1]). Same Gaussians, smaller off -> visible gap in z (bla/opacity_clipfill).
+                               # Own moments cache (tag opsqrt / opsoft<eps>); the fill's "off" is the form's value of sigmoid(-7).
+                               # Not with empty_opacity
+    opacity_eps: 0.02          # softlogit's eps (in (0, 0.5)); unused by the other forms
   # Dead fitted Gaussians (the anchored fitter has no opacity floor: ~13-15% of them freeze near opacity 1/255, invisible).
   # unoccupied: TRAINING treats the slots whose fitted opacity < `opacity` as slots without a depth-peel hit -- the network input
   # there is the noise (as at invalid slots), no x0 loss, the rendering loss renders the prediction without them (as pruned), and

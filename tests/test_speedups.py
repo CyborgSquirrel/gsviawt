@@ -383,7 +383,8 @@ def test_sparse_then_gpu_fill_equals_dense_fill(free, monkeypatch):
 # ---------------------------------------------------------------- 2 batched photometric render
 
 
-def _photom_fake(data_dir, batched, floor_px=None, dead=False):
+def _photom_fake(data_dir, batched, floor_px=None, dead=False, enc=None):
+  """enc: the x0 encoding (None: the default); its opacity_form / opacity_eps set on the model."""
   import tempfile
   from gs_dataset import WTFeatureDataset, render_catalog
   from module import DSSIMLoss
@@ -395,7 +396,7 @@ def _photom_fake(data_dir, batched, floor_px=None, dead=False):
   cat = render_catalog(src)
   cat = cat.take([p for p, v in enumerate(cat.df["view_idx"].to_list()) if v in set(idx)])
   w = gd.GridTargetDataset(WTFeatureDataset(listing, cat, num_layers=6, num_views=2, depth_size=None, image_size=504,
-                                            read_features=False), idx, dead_opacity=0.01 if dead else None)
+                                            read_features=False), idx, enc, dead_opacity=0.01 if dead else None)
   mean, std, lo, hi = gd.compute_stats(w, idx)[:4]
   dev = torch.device("cuda")
   model = gd.GSDiffusionModel.__new__(gd.GSDiffusionModel)
@@ -403,6 +404,7 @@ def _photom_fake(data_dir, batched, floor_px=None, dead=False):
   model.backbone = None
   if floor_px is not None:
     model.floor_add_px = floor_px
+  model.opacity_form, model.opacity_eps = w.encoding["opacity_form"], w.encoding["opacity_eps"]
   for n, v in (("x0_mean", mean), ("x0_std", std), ("x0_lo", lo), ("x0_hi", hi)):
     model.register_buffer(n, v.float())
   cfg = OmegaConf.create({"loss": {"photom": {"for": ["target"], "l1_weight": 1.0, "dssim_weight": 0.85}},

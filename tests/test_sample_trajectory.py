@@ -152,7 +152,8 @@ def test_recorder_npz(tmp_path, monkeypatch, dtype):
   # decoding the slots from the npz alone (as (1, 1, C, N, 1)) = the model's decode of the state at the hit slots
   st = lambda a: torch.from_numpy(a)
   slots = st(f["x_t"][steps, 0].astype(np.float32)).T[None, None, :, :, None]
-  dec = gd.decode_x0(slots, st(f["x0_mean"]), st(f["x0_std"]), st(f["x0_lo"]), st(f["x0_hi"]), clamp=str(f["decode_clamp"]))
+  dec = gd.decode_x0(slots, st(f["x0_mean"]), st(f["x0_std"]), st(f["x0_lo"]), st(f["x0_hi"]), clamp=str(f["decode_clamp"]),
+                     opacity_form=str(f["opacity_form"]), opacity_eps=float(f["opacity_eps"]))
   sel_t = torch.from_numpy(sel)
   for key in g:
     ref = g[key][0].permute(0, 2, 3, 1)[sel_t]                                     # (N, c)

@@ -4,7 +4,8 @@
 Per grid, on the raw x0 encode_grid gives (CHANNELS, L, H, W), float64, every layer on its own, every channel on its own:
   1. free hit slots (free: dead = fitted opacity < opacity_threshold | importance = dead | the least important prune_frac of the
      grid's Gaussians): push-pull filled from the KEPT hit slots, then their opacity logit set to OFF_LOGIT (-7: the encoding's
-     clamp, sigmoid 9.1e-4 < gsplat's 1/255 cutoff -- off, invisible). free none: no such pass.
+     clamp, sigmoid 9.1e-4 < gsplat's 1/255 cutoff -- off, invisible). free none: no such pass. (diffusion.scale_encoding.opacity_form
+     sqrt / softlogit: the opacity channel is that form, push-pulled as it is; "off" is its value of opacity sigmoid(-7), off_value.)
   2. nohit: the slots without a depth-peel hit push-pull filled from ALL hit slots (the freed ones with their pass-1 values
      included); the opacity there is the filled value (never rendered).
 freed_opacity keep (instead of off): pass 1 fills the freed slots' 13 other channels as above, but their opacity logit stays the
@@ -48,8 +49,7 @@ import torch.nn.functional as F
 import torch.utils.data
 
 import grid_io
-
-OFF_LOGIT = -7.0                 # = -gs_diffusion.OPACITY_LOGIT_CLAMP
+from gaussians import OFF_LOGIT, opacity_off_value   # OFF_LOGIT -7.0 = -gs_diffusion.OPACITY_LOGIT_CLAMP
 QUAT = slice(4, 8)
 FILL_MODES = ("off", "on")
 FILL_FREES = ("none", "dead", "importance")
@@ -129,6 +129,13 @@ def fill_tag(fill):
   return "".join(parts)
 
 
+def off_value(encoding):
+  """The freed slots' "off" opacity for an x0 encoding (dict with opacity_form / opacity_eps; None or without them: the logit form):
+  the encoded value of opacity sigmoid(OFF_LOGIT) -- OFF_LOGIT itself for the logit form (diffusion.scale_encoding.opacity_form)."""
+  e = encoding or {}
+  return opacity_off_value(e.get("opacity_form", "logit"), e.get("opacity_eps", 0.02))
+
+
 def quat_align(encoding):
   """fill_layers' align for an x0 encoding (dict with rot_form): False for rot_form bk (its quaternions averaged as stored)."""
   return (encoding or {}).get("rot_form") != "bk"
@@ -202,24 +209,25 @@ def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None):
 
 
 def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None, method="pushpull", align=True, mix_alpha=0.5,
-            freed_opacity="off"):
+            freed_opacity="off", off=OFF_LOGIT):
   """The fill of one grid's raw x0 (C, L, H, W) (tensor, any float dtype, any device): free (L, H, W) bool (None: no free slots)
   filled from the kept hit slots and set to OFF_LOGIT; then (nohit) the slots without a hit filled from all hit slots
   (fs_compute.run_one's T1 and whole-layer passes). -> (C, L, H, W) float32. pyramid_dtype: the push-pulls' (float32 by default:
   float64 is ~18x slower on consumer GPUs; the result is fs_compute's (float64) to ~1e-6, tests/test_smooth_fill.py).
   method: pushpull | nearest (copy the nearest source slot, nearest_index; every map on its own, so L may be a batch's B * L).
   align: fill_layers' (push-pull, mix). mix_alpha: method mix's (fill_layers; every map on its own, so L may be B * L here too).
-  freed_opacity: off (the free slots' opacity OFF_LOGIT) | keep (their own value in x0, in `dtype`)."""
+  freed_opacity: off (the free slots' opacity OFF_LOGIT) | keep (their own value in x0, in `dtype`). off: the value "off" is in the
+  x0's opacity channel (off_value(the encoding); OFF_LOGIT for the logit form)."""
   if method not in FILL_METHODS:
     raise ValueError(f"fill_x0: method must be one of {FILL_METHODS}, got {method!r}")
   if freed_opacity not in FILL_FREED_OPACITIES:
     raise ValueError(f"fill_x0: freed_opacity must be one of {FILL_FREED_OPACITIES}, got {freed_opacity!r}")
   with torch.autocast(device_type=x0.device.type, enabled=False):   # (eval_diffusion reads its volumes under bf16 autocast: the
     return _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha,   # fill in `dtype` regardless; eigh)
-                    freed_opacity)
+                    freed_opacity, off)
 
 
-def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha, freed_opacity="off"):
+def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha, freed_opacity="off", off=OFF_LOGIT):
   hit = hit.to(x0.device, torch.bool)
   x = x0.to(dtype).transpose(0, 1)                                # (L, C, H, W)
   if method == "const":   # (the model sets the no-hit targets: they are 0 in normalized units)
@@ -231,7 +239,7 @@ def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alph
       x = copy_from(x, nearest_index(hit & ~free), free)
     else:
       x = fill_layers(x, hit & ~free, free, pyramid_dtype, align, mix_alpha if method == "mix" else None)
-    x[:, 0] = torch.where(free, torch.full_like(x[:, 0], OFF_LOGIT) if own is None else own, x[:, 0])
+    x[:, 0] = torch.where(free, torch.full_like(x[:, 0], off) if own is None else own, x[:, 0])
   if nohit:
     if method == "nearest":
       x = copy_from(x, nearest_index(hit), ~hit)
@@ -379,9 +387,9 @@ def fill_device(method):
   return torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
 
 
-def apply_fill(x0, grid, hit, fill, ref=None, align=True):
+def apply_fill(x0, grid, hit, fill, ref=None, align=True, off=OFF_LOGIT):
   """encode_grid's raw x0 (C, L, H, W) float32 numpy of `grid` -> the filled x0 (float32 numpy; fill off: x0 itself). hit (L, H, W)
-  bool. align: quat_align(the encoding). Filled on fill_device(method)."""
+  bool. align: quat_align(the encoding); off: off_value(the encoding). Filled on fill_device(method)."""
   f = normalize_fill(fill)
   if f["mode"] == "off":
     return x0
@@ -389,7 +397,7 @@ def apply_fill(x0, grid, hit, fill, ref=None, align=True):
   dev = fill_device(f["method"])
   return fill_x0(torch.from_numpy(np.asarray(x0)).to(dev), torch.as_tensor(np.asarray(hit, bool)),
                  None if free is None else torch.from_numpy(free), f["nohit"], method=f["method"], align=align,
-                 mix_alpha=f["mix_alpha"], freed_opacity=f["freed_opacity"]).cpu().numpy()
+                 mix_alpha=f["mix_alpha"], freed_opacity=f["freed_opacity"], off=off).cpu().numpy()
 
 
 # ---------------------------------------------------------------------------------------------------------- importance files
