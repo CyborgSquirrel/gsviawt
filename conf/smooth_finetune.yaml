@@ -1,0 +1,48 @@
+# Config for smooth_finetune.py -- see its docstring. Defaults = bla/smooth_reg's best setting: pair (a) (opacity + log-covariance
+# + offset), delta 1, penalty 50 % of the start photometric loss (lam per grid), 1000 steps.
+defaults:
+  - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: none
+
+mode: finetune        # finetune | pack | validate
+grids: ???            # the input packed grids file (only read)
+source_h5: ???        # its render file (the grids' source_h5 attr may be another machine's path)
+out_dir: ???          # <out_dir>/grids_sparse/ (staging), <out_dir>/_smooth/ (per-grid logs), <out_dir>/grids.h5 (packed)
+shard_id: 0           # an int in the seeds ([seed, shard_id, mesh, view]), so shards draw different cameras / colours
+worker: 0             # finetune: this process does the sorted meshes [worker::num_workers]
+num_workers: 1
+meshes: null          # null: every mesh of the grids file; or a list (a subset)
+deadline: null        # unix seconds (the Slurm job's end): no grid is started after deadline - margin_s (exit 0, resumable)
+margin_s: 180
+
+steps: 1000
+frac: 0.5             # lam = frac * L0 / P0 per grid (the penalty is frac of the stored grid's photometric loss at the start)
+min_p0: 1.0e-8        # P0 below this (no pairs): lam = 0 (plain fine-tune)
+delta: 1.0            # Huber delta (in dataset-std units)
+k_surf: 2.0           # same-surface pairs: |z_i - z_j| <= k_surf * min footprint
+cull: -5.54           # opacity pairs with a logit below this (gsplat's 1/255 cull) are dropped
+elementwise: true     # log-covariance without batched matmuls (identical values, faster)
+weights:
+  opacity: 1.0
+  shape_a: 1.0
+  offset: 1.0
+std:                  # s_g: per-channel std of each quantity over all hit slots of the 9 stored grids of bla/smooth_reg (stats.json)
+  opacity: [3.418478134160579]
+  shape_a: [1.7015788647841936, 1.677296988911645, 1.6951853750189092, 1.1579194280318774, 1.3247606629173354, 1.4632383288563102]
+  offset: [4.720329659217217, 4.793894487518396, 4.3123943015404445]
+held_views: [45, 46, 47, 48, 49]   # never trained on; must equal the grids' regression.held_views
+seed: 0
+device: cuda
+threads: 4
+code_tag: null        # recorded in every grid's smooth_finetune attr (e.g. the commit)
+
+delete_staging: true  # pack: delete grids_sparse/ once grids.h5 is verified
+n_validate: 12        # validate: grids re-read + rendered (and copied to sample.h5)
+
+hydra:
+  job:
+    chdir: false
+  output_subdir: null
+  run:
+    dir: .
