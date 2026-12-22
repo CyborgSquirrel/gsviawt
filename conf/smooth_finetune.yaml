@@ -23,6 +23,8 @@ delta: 1.0            # Huber delta (in dataset-std units)
 k_surf: 2.0           # same-surface pairs: |z_i - z_j| <= k_surf * min footprint
 cull: -5.54           # opacity pairs with a logit below this (gsplat's 1/255 cull) are dropped
 elementwise: true     # log-covariance without batched matmuls (identical values, faster)
+fast_step: true       # the fine-tune loop of smooth_fast.py (fused / compiled / sync-free; same result to float noise, ~2x faster)
+render_packed: true   # gsplat packed mode in the fast loop (false: ~10 % faster on one camera, same result to float noise)
 weights:
   opacity: 1.0
   shape_a: 1.0

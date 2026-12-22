@@ -244,8 +244,13 @@ def psnr_views(p, cams, ids):
 
 # ---------------------------------------------------------------------------------------------------------------- fine-tune
 
-def finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen):
-  """anchored_3dgs.finetune + lam * penalty, in place. -> (photometric (steps,), penalty (steps,)) numpy."""
+def finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, fast=True, packed=True):
+  """anchored_3dgs.finetune + lam * penalty, in place. -> (photometric (steps,), penalty (steps,)) numpy.
+  fast: smooth_fast.finetune (same math and random draws, fused / compiled / sync-free step, ~2x faster); False: the reference
+  loop below. packed: gsplat packed mode (fast path only; False is ~10 % faster on one camera, same result to float noise)."""
+  if fast:
+    import smooth_fast
+    return smooth_fast.finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, packed=packed)
   import anchored_3dgs as an
   from module import DSSIMLoss
   background = an.check_background(fit)
@@ -325,7 +330,8 @@ def one_grid(cfg, sh, m, v, name, ref, views, cams, held_cams, scene_extent, tra
   gen = an.noise_generator(device, [int(cfg.seed)] + key)
   torch.cuda.synchronize(); t1 = time.perf_counter()
   with torch.enable_grad():
-    photo, pen = finetune(flat, cams, fit, scene_extent, int(cfg.steps), lam, geo, s, pc, rng, gen)
+    photo, pen = finetune(flat, cams, fit, scene_extent, int(cfg.steps), lam, geo, s, pc, rng, gen, fast=bool(cfg.fast_step),
+                          packed=bool(cfg.render_packed))
   torch.cuda.synchronize(); t_loop = time.perf_counter() - t1
   with torch.no_grad():
     p = an.flat_render_params(flat)
@@ -340,7 +346,8 @@ def one_grid(cfg, sh, m, v, name, ref, views, cams, held_cams, scene_extent, tra
           "culled_after": float((rows["gaussian_opacities"] < 1 / 255).mean()),
           "sec_loop": t_loop, "ms_per_step": 1000 * t_loop / max(1, int(cfg.steps)), "sec_total": None}
   record = {"steps": int(cfg.steps), "frac": float(cfg.frac), "delta": pc.delta, "weights": pc.weights, "k_surf": float(cfg.k_surf),
-            "cull": pc.cull, "lam": lam, "L0": L0, "P0": P0, "seed": int(cfg.seed), "source_grids": ref.path, "code": cfg.code_tag}
+            "cull": pc.cull, "fast_step": bool(cfg.fast_step), "render_packed": bool(cfg.render_packed), "lam": lam, "L0": L0, "P0": P0,
+            "seed": int(cfg.seed), "source_grids": ref.path, "code": cfg.code_tag}
   write_grid(os.path.join(out, "grids_sparse", name), src, rows, {"smooth_finetune": json.dumps(record)})
   info["sec_total"] = time.perf_counter() - t0
   # (after the grid: a view counts as done when its grid exists; a json without its grid is rewritten on resume)
