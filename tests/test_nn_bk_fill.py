@@ -672,3 +672,16 @@ def test_deferred_moments_mix_equal_cpu_moments(monkeypatch):
     got = gd.finish_moments(p, torch.device("cuda"))
     for a, b in zip(got, want):
       np.testing.assert_allclose(np.asarray(a, np.float64), np.asarray(b, np.float64), rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.skipif(not CUDA, reason="CUDA")
+@pytest.mark.parametrize("method", ["pushpull", "nearest", "mix"])
+def test_fill_under_bf16_autocast(method):
+  """eval_diffusion reads its volumes (apply_fill on CUDA for nearest / mix) under bf16 autocast: the fill runs in float32 anyway
+  (the mix's / push-pull's eigh has no bf16 CUDA kernel) and gives the same values."""
+  x, hit, free = _bk_fixture(seed=5)
+  run = lambda: gs_fill.fill_x0(torch.from_numpy(x).cuda(), torch.from_numpy(hit), torch.from_numpy(free), method=method, align=False)
+  want = run()
+  with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+    got = run()
+  assert got.dtype == torch.float32 and torch.equal(got, want)

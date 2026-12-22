@@ -198,6 +198,11 @@ def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None
   align: fill_layers' (push-pull, mix). mix_alpha: method mix's (fill_layers; every map on its own, so L may be B * L here too)."""
   if method not in FILL_METHODS:
     raise ValueError(f"fill_x0: method must be one of {FILL_METHODS}, got {method!r}")
+  with torch.autocast(device_type=x0.device.type, enabled=False):   # (eval_diffusion reads its volumes under bf16 autocast: the
+    return _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha)   # fill in `dtype` regardless; eigh)
+
+
+def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha):
   hit = hit.to(x0.device, torch.bool)
   x = x0.to(dtype).transpose(0, 1)                                # (L, C, H, W)
   if method == "const":   # (the model sets the no-hit targets: they are 0 in normalized units)
