@@ -52,6 +52,27 @@ loss:
                         # | color (the same, over one fresh uniform random solid RGB colour per step).
                         # Evaluation (regression mode's held-out PSNR) is always over black
 
+# smoothness penalty DURING the fit (anchored_3dgs.SmoothPenalty; bla/smooth_fullfit): smooth_finetune.py's pair (a) penalty on
+# the rendered subset's own slot lattice every combined-fit step, and (finetune: true) in the per-view fine-tune. Off by default
+# (lam 0 and no lam_views: the plain fit, bit for bit).
+smooth:
+  lam: 0.0              # lam of every view (0 and no lam_views = off)
+  lam_views: null       # {local view: lam} (or a json file of one) overriding lam per view, e.g. smooth_finetune's calibrated
+                        # lam of each view's grid (_smooth/<grid>.json "lam")
+  ramp: 0.0             # combined fit: lam ramps linearly 0 -> lam over the first ramp x combined.steps (0: full from step 1)
+  finetune: true        # also during the per-view fine-tune (that view's lam, no ramp)
+  delta: 1.0            # = smooth_finetune.yaml's delta / k_surf / cull / weights / std
+  k_surf: 2.0
+  cull: -5.54
+  weights:
+    opacity: 1.0
+    shape_a: 1.0
+    offset: 1.0
+  std:
+    opacity: [3.418478134160579]
+    shape_a: [1.7015788647841936, 1.677296988911645, 1.6951853750189092, 1.1579194280318774, 1.3247606629173354, 1.4632383288563102]
+    offset: [4.720329659217217, 4.793894487518396, 4.3123943015404445]
+
 # regression mode: these local views are held out instead of the val_fraction split, and every written view's held-out PSNR
 # (mean over these views, full image, like fit_3dgs's val/PSNR) is reported for the shared and the fine-tuned grids
 regression:
