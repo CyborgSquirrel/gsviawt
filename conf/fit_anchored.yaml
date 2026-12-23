@@ -95,9 +95,11 @@ scale_reg:
 regression:
   held_views: null
 
-fast_step: false        # true: the fast per-step loop (anchored_fast.py; loss.background black | color): same result to float
-                        # noise (bla/fit_speed/step/README.md). false: the reference loops in anchored_3dgs.py
-render_packed: true     # fast_step only: gsplat packed mode (the reference's); false = unpacked, same result
+fast_step: true         # the fast per-step loop (anchored_fast.py; ~1.5x per combined-fit step; validated against the reference's
+                        # rerun band, bla/fit_speed/step/README.md); loss.background noise always runs the reference loop.
+                        # false: the reference loops in anchored_3dgs.py (results differ only by float rounding)
+render_packed: false    # fast_step only: gsplat unpacked mode (fewer kernels and host syncs, faster, same result); true = packed,
+                        # the reference's mode
 
 log_every: 1000         # console loss line every this many steps (the per-step losses are saved, and go to wandb when on)
 wandb:

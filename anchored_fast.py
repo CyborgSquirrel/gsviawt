@@ -1,5 +1,5 @@
-"""Fast per-step loop of anchored_3dgs.py's combined fit and per-view fine-tune (fit_anchored.py with fast_step=true;
-bla/fit_speed/step/README.md). The same math as the reference loops (anchored_3dgs.fit_combined / finetune), restructured for
+"""Fast per-step loop of anchored_3dgs.py's combined fit and per-view fine-tune (fit_anchored.py fast_step, default true, with
+render_packed default false, since the validation in bla/fit_speed/step/README.md). The same math as the reference loops (anchored_3dgs.fit_combined / finetune), restructured for
 speed; equal to float rounding (tests/test_anchored_fast.py; full fits differ from the reference by no more than the reference
 from its own rerun, gsplat's backward being nondeterministic):
   - gather: a view's subset by index_select on flat views of the per-anchor params (scales (A,L,3) -> (A*L,3) at idx*L+lev,
@@ -37,7 +37,7 @@ def _background(cfg):
 
 
 def _packed(cfg, packed):
-  return bool(cfg.get("render_packed", True)) if packed is None else bool(packed)
+  return bool(cfg.get("render_packed", False)) if packed is None else bool(packed)
 
 
 def view_index(anchors_t, n_levels):

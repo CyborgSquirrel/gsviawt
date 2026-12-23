@@ -17,7 +17,8 @@ CPU = torch.device("cpu")
 def _cfg(background="color", combined_steps=40, finetune_steps=30):
   c = OmegaConf.load(fb.__file__.replace("fit_batched.py", "conf/fit_anchored.yaml"))
   c = OmegaConf.merge(c, {"loss": {"background": background}, "combined": {"steps": combined_steps},
-                          "finetune": {"steps": finetune_steps}, "hdf5_path": "x", "mesh_index": 0, "output_dir": "y"})
+                          "finetune": {"steps": finetune_steps}, "hdf5_path": "x", "mesh_index": 0, "output_dir": "y",
+                          "fast_step": False})   # the reference loops (their toy renderer is patched into an.render)
   return c
 
 
@@ -331,7 +332,7 @@ def _e2e_cfg(h5, out, **kw):
   base.pop("hydra", None)
   cfg = OmegaConf.merge(base, mine, {"hdf5_path": str(h5), "output_dir": str(out), "device": "cpu", "loss": {"background": "color"},
                                      "regression": {"held_views": [4, 5]}, "combined": {"steps": 12}, "finetune": {"steps": 6},
-                                     "log_every": 1000})
+                                     "log_every": 1000, "fast_step": False})   # fit_anchored's reference loops (toy an.render)
   return OmegaConf.merge(cfg, kw)
 
 
