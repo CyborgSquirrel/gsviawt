@@ -349,6 +349,12 @@ loader:
   num_workers: 4
   persistent_workers: true
 
+# the validation sets' loaders (train_gs.GSDataModule.val_dataloader): each set's items loaded by this many persistent worker
+# processes (at most loader.num_workers; the same volumes in the same order and the same items as in the main process:
+# PairedRandomSampler, per-volume seeding). 0: in the main process (before 2026-12-23 always; ~70 % of a validation's time)
+val_loader:
+  num_workers: 3
+
 trainer:
   max_epochs: 20000
   accelerator: auto

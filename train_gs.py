@@ -62,7 +62,7 @@ import torch.nn as nn
 import torch.utils.checkpoint
 from einops import pack, rearrange
 from omegaconf import DictConfig, OmegaConf, open_dict
-from torch.utils.data import ConcatDataset, DataLoader
+from torch.utils.data import ConcatDataset, DataLoader, RandomSampler
 
 import wandb
 
@@ -168,6 +168,25 @@ def fill_on_device(dm):
   for ds in [getattr(dm, "train_ds", None), *(getattr(dm, "val_datasets", None) or {}).values()]:
     if isinstance(ds, gs_diffusion.GridTargetDataset):
       ds.fill_in_loader = False
+
+
+class PairedRandomSampler(RandomSampler):
+  """The shuffle of a validation loader with worker processes: RandomSampler's order from `generator`, after one int64 drawn from
+  that generator first -- the draw a DataLoader's iterator makes from its generator for the base seed. A loader in the main
+  process (num_workers 0) makes it at every validation (a new iterator each time); one that keeps its workers (persistent) makes it
+  only once, from its own generator. With this sampler the generator sees the same draws in the same order either way, so after
+  the same reseed_validation(k) both score the same volumes in the same order (paired with every run so far)."""
+
+  def __iter__(self):
+    torch.empty((), dtype=torch.int64).random_(generator=self.generator)
+    yield from super().__iter__()
+
+
+def val_num_workers(cfg):
+  """The worker processes of each validation set's loader (persistent): val_loader.num_workers, at most loader.num_workers (a run /
+  an eval with loader.num_workers 0: 0, the main process as before)."""
+  n = OmegaConf.select(cfg, "val_loader.num_workers", default=0)
+  return max(0, min(int(n or 0), int(OmegaConf.select(cfg, "loader.num_workers", default=0) or 0)))
 
 
 RNG_STATE_KEY = "rng_state"   # the checkpoint's global random states (GSLightningModule.on_save_checkpoint)
@@ -898,13 +917,34 @@ class GSDataModule(pl.LightningDataModule):
     fill_on_device(self)
     self._val_generators = {name: torch.Generator() for name in self.val_datasets}
     self.reseed_lightning()
+    workers = val_num_workers(self.cfg)
+    if workers == 0:   # (val_loader.num_workers 0: in the main process, as before)
+      return [
+        DataLoader(
+          ds,
+          shuffle=True,   # every validation iterates it afresh: a new random order, so a partial one is a random sample
+          generator=self._val_generators[name],   # seeded per validation by reseed_validation (paired across runs)
+          collate_fn=collate_with_batch_size,
+          num_workers=0,
+          batch_size=self.cfg.loader.batch_size,
+          drop_last=False,
+        )
+        for name, ds in self.val_datasets.items()
+      ]
+    # val_loader.num_workers > 0: each set's items loaded by its own persistent workers (they start at the set's first validation).
+    # The order: PairedRandomSampler on the set's generator, the same volumes in the same order as the in-process loader after the
+    # same reseed; the workers' base seed from a generator of their own (not the shuffle's, not the global one: the training's
+    # random stream is untouched). The items are seeded per volume (seeded / seed_targets), so a worker loads what the main process
+    # would.
+    log.info("validation loaders: %d persistent workers per set (%d sets)", workers, len(self.val_datasets))
     return [
       DataLoader(
         ds,
-        shuffle=True,   # every validation iterates it afresh: a new random order, so a partial one is a random sample
-        generator=self._val_generators[name],   # seeded per validation by reseed_validation (paired across runs)
+        sampler=PairedRandomSampler(ds, generator=self._val_generators[name]),
+        generator=torch.Generator().manual_seed(int(self.validation_seed(0, f"workers/{name}"))),
         collate_fn=collate_with_batch_size,
-        num_workers=0,
+        num_workers=workers,
+        persistent_workers=True,
         batch_size=self.cfg.loader.batch_size,
         drop_last=False,
       )
