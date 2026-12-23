@@ -355,6 +355,9 @@ def fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step=None,
   anchor (N_v,)], "levels": [per-view (N_v,)]} on the device, views indexed like cams. Each step: subset view and camera drawn
   independently from the training views; gen: the noise-background generator (loss.background noise). Returns (photometric,
   total) per-step losses (numpy)."""
+  if cfg.get("fast_step", False):   # the fast loop (anchored_fast.py): same result to float noise
+    import anchored_fast
+    return anchored_fast.fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step, gen)
   background = check_background(cfg)
   steps = int(cfg.combined.steps)
   lrs = {k: float(cfg.lr[k]) for k in PARAM_KEYS}
@@ -387,6 +390,9 @@ def finetune(flat, cams, cfg, scene_extent, rng, log_step=None, gen=None):
   """Per-view fine-tune of a flattened subset (view_params; offset/scales/quats/opacities/sh0 trained, means_original frozen),
   in place, fresh Adam; cameras drawn from all training views; offset lr exponential pos_lr_start -> pos_lr_end (x the combined
   base); gen: the noise-background generator (loss.background noise). Returns (photometric, total) per-step losses (numpy)."""
+  if cfg.get("fast_step", False):
+    import anchored_fast
+    return anchored_fast.finetune(flat, cams, cfg, scene_extent, rng, log_step, gen)
   background = check_background(cfg)
   steps = int(cfg.finetune.steps)
   params = {k: flat[k].requires_grad_(True) for k in PARAM_KEYS}
