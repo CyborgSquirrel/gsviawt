@@ -335,8 +335,8 @@ def _e2e_cfg(h5, out, **kw):
   return OmegaConf.merge(cfg, kw)
 
 
-@pytest.mark.parametrize("fast", [False, True])
-def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast):
+@pytest.mark.parametrize("fast,smooth", [(False, 0.0), (True, 0.0), (False, 0.5), (True, 0.5)])
+def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
   """fit_batched.fit_shard (2 meshes per combined batch, 2 views per fine-tune batch, merge in a worker process, pack) writes the
   grids fit_anchored.py writes (toy rasterizer, CPU: deterministic), the regression scores, DONE markers, then packs + cleans."""
   import glob
@@ -346,13 +346,14 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast):
   h5 = tmp_path / "render.h5"
   _synthetic_h5(h5)
   ref_root, bat_root = tmp_path / "ref", tmp_path / "bat"
+  sm = {"smooth": {"lam": smooth, "ramp": 0.3}}   # the fit-time smoothness hook (off at lam 0)
   for M in range(3):
-    c = _e2e_cfg(h5, ref_root, mesh_index=M)
+    c = _e2e_cfg(h5, ref_root, mesh_index=M, **sm)
     for k in ("mesh_indices", "packed", "batch"):
       c.pop(k)
     fa.main.__wrapped__(c)
   cfg = _e2e_cfg(h5, bat_root, mesh_indices="all", packed=str(tmp_path / "grids.h5"),
-                 batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True})
+                 batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True}, **sm)
   fb.fit_shard(cfg)
   assert os.path.exists(tmp_path / "grids.h5") and not os.path.exists(bat_root / "grids_sparse")
   idx, _, _ = grid_io.read_packed_index(str(tmp_path / "grids.h5"))
@@ -372,7 +373,10 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast):
       got = grid_io.read_grid(idx[row])
       assert np.array_equal(got.valid, ref.valid)
       for k in ref.rows:
-        assert np.allclose(got.rows[k], ref.rows[k], atol=2e-4), (M, v, k, np.abs(got.rows[k] - ref.rows[k]).max())
+        # with the smoothness term, the toy's near-isotropic Gaussians leave the quaternion a near-null direction of the loss:
+        # Adam (eps 1e-15) turns 1e-9 float-order differences there into +-lr steps (losses and the other fields still agree)
+        tol = 2e-2 if (smooth and k == "gaussian_quats") else 2e-4
+        assert np.allclose(got.rows[k], ref.rows[k], atol=tol), (M, v, k, np.abs(got.rows[k] - ref.rows[k]).max())
       for a in ("mesh_index", "primary_view_in_mesh", "num_gaussians", "scene_extent", "source_h5", "supervision_views_rows"):
         assert got.attrs[a] == ref.attrs[a], a
   # rerun on the packed shard: a no-op
