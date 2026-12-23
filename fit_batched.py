@@ -181,7 +181,7 @@ class StackedCams:
     self.gt, self.alpha, self.viewmat, self.K = st("gt"), st("alpha"), st("viewmat"), st("K")
 
 
-def fit_combined_b(jobs, cfg, scene_extents, steps_fn, device, log_every=1000, sched=None):
+def fit_combined_b(jobs, cfg, scene_extents, steps_fn, device, log_every=1000, sched=None, smooths=None):
   """The combined fit of len(jobs) meshes in lockstep. jobs[b]: {"anchors": build_anchors dict, "cams": an.Cameras}. Returns per
   mesh (params dict (detached, its own anchors), photometric (steps,), loss (steps,)) -- fit_combined's results."""
   background = check_background_b(cfg)
@@ -232,15 +232,30 @@ def fit_combined_b(jobs, cfg, scene_extents, steps_fn, device, log_every=1000, s
   o0, o1 = float(cfg.combined.offset_lr_start), float(cfg.combined.offset_lr_end)
   ar = torch.arange(B, device=device)
   photo_log = torch.zeros(steps, B, device=device)
+  loss_log = torch.zeros(steps, B, device=device)
+  smooths = smooths if smooths is not None and any(x is not None for x in smooths) else None
+  SVh = SV.cpu().numpy() if smooths is not None else None
   for it in range(1, steps + 1):
     sv, cam = SV[it - 1], CAM[it - 1]
     sel, lsel = IDX[ar, sv].reshape(-1), LIDX[ar, sv].reshape(-1)  # (B * Smax,): index_select gathers (anchored_fast's)
     off = torch.cat(offsets + [off_pad])
     g = lambda t, i, *tail: t.index_select(0, i).view(B, Smax, *tail)
-    rgb, alpha = rasterize(g(pos, sel, 3) + g(off, sel, 3), g(flat["quats"], sel, 4), g(flat["scales"].view(-1, 3), lsel, 3),
-                           g(flat["opacities"].view(-1), lsel), g(flat["sh0"], sel, 1, 3), cams.viewmat[ar, cam],
-                           cams.K[ar, cam], cams.W, cams.H)
+    means, quats = g(pos, sel, 3) + g(off, sel, 3), g(flat["quats"], sel, 4)
+    scales, opac = g(flat["scales"].view(-1, 3), lsel, 3), g(flat["opacities"].view(-1), lsel)
+    rgb, alpha = rasterize(means, quats, scales, opac, g(flat["sh0"], sel, 1, 3), cams.viewmat[ar, cam], cams.K[ar, cam],
+                           cams.W, cams.H)
     photo = steps_fn.photometric(rgb, alpha, cams.gt[ar, cam], cams.alpha[ar, cam], BG[it - 1], ld)
+    loss = photo.sum()
+    if smooths is not None:   # the fit-time smoothness hook (anchored_3dgs.SmoothPenalty), per mesh on its own unpadded subset
+      for b, sm in enumerate(smooths):
+        if sm is None:
+          continue
+        v = int(SVh[it - 1, b]); n = int(counts[b][v])
+        t = sm.term({"means": means[b, :n], "scales": scales[b, :n], "quats": quats[b, :n], "opacities": opac[b, :n]}, v,
+                    "combined", it, sm.factor(it, steps))
+        if t is not None:
+          loss = loss + t
+          loss_log[it - 1, b] = t.detach()
     f = an.exp_factor(it, steps, o0, o1)
     mult = lr_multiplier(sched, it, steps)
     for b in range(B):
@@ -249,17 +264,18 @@ def fit_combined_b(jobs, cfg, scene_extents, steps_fn, device, log_every=1000, s
       for gi, k in enumerate(("scales", "quats", "opacities", "sh0")):
         opt.param_groups[B + gi]["lr"] = lr[k] * mult
     opt.zero_grad(set_to_none=True)
-    photo.sum().backward()
+    loss.backward()
     opt.step()
     photo_log[it - 1] = photo.detach()
     if log_every and it % int(log_every) == 0:
       log.info("combined step %d: photometric %s", it, " ".join(f"{float(x):.5f}" for x in photo.detach()))
   photo_np = photo_log.cpu().numpy()
+  loss_np = photo_np + loss_log.cpu().numpy()          # total = photometric + the smoothness term (0 without)
   out = []
   for b in range(B):
     s, e = int(start[b]), int(start[b + 1])
     p = {"offset": offsets[b].detach(), **{k: flat[k].detach()[s:e] for k in ("scales", "quats", "opacities", "sh0")}}
-    out.append(({k: p[k].contiguous() for k in an.PARAM_KEYS}, photo_np[:, b].copy(), photo_np[:, b].copy()))
+    out.append(({k: p[k].contiguous() for k in an.PARAM_KEYS}, photo_np[:, b].copy(), loss_np[:, b].copy()))
   return out
 
 
@@ -296,7 +312,7 @@ class FlatBatch:
     return d
 
 
-def finetune_b(fb, cams, cfg, scene_extent, keys, steps_fn):
+def finetune_b(fb, cams, cfg, scene_extent, keys, steps_fn, smooth=None, views_j=None):
   """anchored_3dgs.finetune for a FlatBatch (in place): view b's streams from keys[b] = [seed, M, v] (camera default_rng(key)
   rng.choice per step, colour noise_generator(key)). -> photometric (steps, B) numpy."""
   background = check_background_b(cfg)
@@ -320,18 +336,30 @@ def finetune_b(fb, cams, cfg, scene_extent, keys, steps_fn):
   ld = float(cfg.loss.lambda_dssim)
   p0, p1 = float(cfg.finetune.pos_lr_start), float(cfg.finetune.pos_lr_end)
   photo_log = torch.zeros(steps, fb.B, device=dev)
+  pen_log = torch.zeros(steps, fb.B, device=dev)
   for it in range(1, steps + 1):
     ci = CAM[it - 1]
     rgb, alpha = fb.render(cams.viewmat[ci], cams.K[ci], cams.W, cams.H)
     photo = steps_fn.photometric(rgb, alpha, cams.gt[ci], cams.alpha[ci], BG[it - 1], ld)
     opt.param_groups[0]["lr"] = lr["offset"] * an.exp_factor(it, steps, p0, p1)
+    loss = photo.sum()
+    if smooth is not None:   # the smoothness hook in the fine-tune: per view on its unpadded rows (anchored_3dgs.finetune's p)
+      for b, j in enumerate(views_j):
+        n, p = fb.N[b], fb.p
+        t = smooth.term({"means": fb.means_original[b, :n] + p["offset"][b, :n], "scales": p["scales"][b, :n],
+                         "quats": p["quats"][b, :n], "opacities": p["opacities"][b, :n]}, j, "finetune", it)
+        if t is not None:
+          loss = loss + t
+          pen_log[it - 1, b] = t.detach()
     opt.zero_grad(set_to_none=True)
-    photo.sum().backward()
+    loss.backward()
     opt.step()
     photo_log[it - 1] = photo.detach()
   for k in an.PARAM_KEYS:
     fb.p[k] = fb.p[k].detach()
-  return photo_log.cpu().numpy()
+  photo = photo_log.cpu().numpy()
+  fb.loss_log = photo + pen_log.cpu().numpy()   # total per step (photometric + smoothness term): the grid's final_loss
+  return photo
 
 
 @torch.no_grad()
@@ -518,7 +546,13 @@ def _timed(h, stage, sec):
 def run_group(hs, cfg, bc, steps_fn, device, writer):
   """the loaded meshes hs: combined fit (batched over the ones without combined.npz), then every mesh's fine-tunes."""
   import fit_anchored as fa
-  setup = combined_setup(cfg)
+  for h in hs:
+    h["setup"] = combined_setup(cfg)
+    h["smooth"] = None
+    if an.smooth_active(cfg):   # fit_anchored's: the per-view lams in the setup, a SmoothPenalty on the mesh's views
+      lams = an.smooth_lams(cfg, h["train"])
+      h["setup"]["smooth"] = {**OmegaConf.to_container(cfg.smooth, resolve=True), "lams": lams}
+      h["smooth"] = an.SmoothPenalty(h["views"], lams, h["cfg"], device)
   for h in hs:
     _timed(h, "load", h["sec_load"])
     if h["sec_merge"]:
@@ -531,7 +565,7 @@ def run_group(hs, cfg, bc, steps_fn, device, writer):
       z = np.load(h["combined_path"])
       fa._check(h["combined_path"], {"labels_sha1": str(z["labels_sha1"]), "n_anchors": int(z["n_anchors"]),
                                      **json.loads(str(z["setup"]))},
-                {"labels_sha1": h["digest"], "n_anchors": len(h["anchors"]["pos"]), **setup})
+                {"labels_sha1": h["digest"], "n_anchors": len(h["anchors"]["pos"]), **h["setup"]})
       h["params"] = {k: torch.tensor(z[k], device=device) for k in an.PARAM_KEYS}
   need = [h for h in hs if "params" not in h]
   if need:
@@ -539,12 +573,13 @@ def run_group(hs, cfg, bc, steps_fn, device, writer):
     log.info("combined fit of meshes %s (anchors %s, B=%d)", [h["M"] for h in need], [len(h["anchors"]["pos"]) for h in need],
              len(need))
     res = fit_combined_b([{"anchors": h["anchors"], "cams": h["cams"]} for h in need], cfg, [h["scene_extent"] for h in need],
-                         steps_fn, device, log_every=int(cfg.log_every), sched=bc.get("combined_lr_schedule"))
+                         steps_fn, device, log_every=int(cfg.log_every), sched=bc.get("combined_lr_schedule"),
+                         smooths=[h["smooth"] for h in need])
     _sync(device); sec = time.time() - t0
     for h, (params, photo, loss) in zip(need, res):
       h["params"] = params
       an.save_npz_atomic(h["combined_path"], labels_sha1=h["digest"], n_anchors=len(h["anchors"]["pos"]),
-                         setup=json.dumps(setup), photom=photo, loss=loss, **{k: v.cpu().numpy() for k, v in params.items()})
+                         setup=json.dumps(h["setup"]), photom=photo, loss=loss, **{k: v.cpu().numpy() for k, v in params.items()})
       with open(os.path.join(h["state"], "combined.done"), "w") as f:
         f.write(h["digest"] + "\n")
       _timed(h, "combined", sec / len(need))
@@ -576,7 +611,8 @@ def finetune_mesh(h, cfg, bc, steps_fn, device, writer):
     del flats
     if h["regression"]:
       sh = heldout_psnr_b(fb, h["held_cams"])
-    photo = finetune_b(fb, h["cams"], mcfg, h["scene_extent"], [[int(cfg.seed), M, v] for v in vs], steps_fn)
+    sm = h["smooth"] if h["smooth"] is not None and bool(cfg.smooth.finetune) else None
+    photo = finetune_b(fb, h["cams"], mcfg, h["scene_extent"], [[int(cfg.seed), M, v] for v in vs], steps_fn, sm, js)
     if h["regression"]:
       ft = heldout_psnr_b(fb, h["held_cams"])
       for b, v in enumerate(vs):
@@ -592,7 +628,7 @@ def finetune_mesh(h, cfg, bc, steps_fn, device, writer):
       params_np = an.flat_numpy(fb.flat_of(b))
       view = {k: h["views"][j][k] for k in ("u", "v", "layer", "valid")}   # (the views are freed before the writer gets here)
       writer.submit(lambda name=h["name"][v], view=view, params_np=params_np, config=config, se=h["scene_extent"],
-                    fl=float(photo[-1, b]) if len(photo) else float("nan"):
+                    fl=float(fb.loss_log[-1, b]) if len(photo) else float("nan"):
                     an.write_view(str(cfg.output_dir), name, params_np, view, meta, config, se, fl, bool(cfg.save_dense)))
     log.info("mesh %d views %s fine-tuned (B=%d, Nmax=%d)%s", M, vs, fb.B, fb.Nmax,
              f", held-out PSNR mean {np.mean(ft):.3f}" if h["regression"] else "")
