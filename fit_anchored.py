@@ -157,6 +157,16 @@ def main(cfg: DictConfig) -> None:
     smooth = an.SmoothPenalty(views, lams, cfg, dev)
     log.info("smoothness penalty on: lam per view %.3g..%.3g, ramp %.2f, finetune %s", min(lams), max(lams),
              float(cfg.smooth.ramp), bool(cfg.smooth.finetune))
+  scale_reg = None
+  if an.scale_reg_active(cfg):   # (likewise only then part of the setup)
+    combined_setup["scale_reg"] = OmegaConf.to_container(cfg.scale_reg, resolve=True)
+    scale_reg = an.ScaleReg(views, cfg, dev)
+    log.info("scale regularization on: %s, floor %g, ramp %.2f, finetune %s",
+             ", ".join(f"{an.ScaleReg.name(k, kk)} lam {lam:.3g}" for k, kk, lam in scale_reg.terms), float(cfg.scale_reg.floor),
+             float(cfg.scale_reg.ramp), bool(cfg.scale_reg.finetune))
+  pens = [x for x in (smooth, scale_reg) if x is not None] or None
+  ft_pens = [x for x, on in ((smooth, smooth is not None and bool(cfg.smooth.finetune)),
+                             (scale_reg, scale_reg is not None and bool(cfg.scale_reg.finetune))) if on] or None
   if os.path.exists(done_path):
     z = np.load(combined_path)
     _check(combined_path, {"labels_sha1": str(z["labels_sha1"]), "n_anchors": int(z["n_anchors"]), **json.loads(str(z["setup"]))},
@@ -169,7 +179,7 @@ def main(cfg: DictConfig) -> None:
     torch.manual_seed(int(cfg.seed))
     params = {k: v.requires_grad_(True) for k, v in an.init_params(anchors, int(cfg.levels), float(cfg.init_opacity), dev).items()}
     photo, combined_loss = an.fit_combined(params, anchors_t, cams, cfg, scene_extent, np.random.default_rng(int(cfg.seed)),
-                                           _log_step("combined"), gen=an.noise_generator(dev, int(cfg.seed)), smooth=smooth)
+                                           _log_step("combined"), gen=an.noise_generator(dev, int(cfg.seed)), smooth=pens)
     params = {k: v.detach() for k, v in params.items()}
     an.save_npz_atomic(combined_path, labels_sha1=digest, n_anchors=n_anchor, setup=json.dumps(combined_setup),
                        photom=photo, loss=combined_loss,
@@ -211,7 +221,7 @@ def main(cfg: DictConfig) -> None:
     rng = np.random.default_rng([int(cfg.seed), M, v])
     photo, loss = an.finetune(flat, cams, cfg, scene_extent, rng, _log_step("finetune", {"finetune/view": v}),
                               gen=an.noise_generator(dev, [int(cfg.seed), M, v]),
-                              smooth=smooth if smooth is not None and bool(cfg.smooth.finetune) else None, view=j)
+                              smooth=ft_pens, view=j)
     if regression:
       reg.setdefault("finetuned", {})[str(v)] = an.heldout_psnr(an.flat_render_params(flat), held_cams)
     config = _view_config(cfg, hdf5_path, rows, train, held, v, "finetune",

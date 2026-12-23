@@ -73,6 +73,16 @@ smooth:
     shape_a: [1.7015788647841936, 1.677296988911645, 1.6951853750189092, 1.1579194280318774, 1.3247606629173354, 1.4632383288563102]
     offset: [4.720329659217217, 4.793894487518396, 4.3123943015404445]
 
+# scale regularization DURING the fit (anchored_3dgs.ScaleReg; bla/scale_reg): terms on each rendered Gaussian's log-scales in
+# slot footprints, x = log(s / fp), mean over the subset's Gaussians, every combined-fit step and (finetune: true) in the
+# per-view fine-tune. Off by default (no terms, or every lam 0: the plain fit, bit for bit).
+scale_reg:
+  terms: []             # list of {kind, k, lam}: quad (mean (max(x, log floor) - log k)^2), hinge (mean max(0, x - log k)^2),
+                        # l1 (mean s / fp; k unused), aniso (mean max(0, log(s_max / max(s_min, floor fp)) - log k)^2, k = r)
+  floor: 0.1            # quad / aniso: axes below floor x fp count as at the floor (no gradient; the encoding's 0.1 px floor)
+  ramp: 0.0             # combined fit: strength ramps linearly 0 -> 1 over the first ramp x combined.steps (0: full from step 1)
+  finetune: true        # also during the per-view fine-tune (no ramp)
+
 # regression mode: these local views are held out instead of the val_fraction split, and every written view's held-out PSNR
 # (mean over these views, full image, like fit_3dgs's val/PSNR) is reported for the shared and the fine-tuned grids
 regression:

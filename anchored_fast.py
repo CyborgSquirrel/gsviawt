@@ -15,7 +15,7 @@ from its own rerun, gsplat's backward being nondeterministic):
     background one torch.rand(3) per step from the same generator, as the reference; losses into preallocated device tensors
   - host syncs per step: only gsplat's own (tile-intersection count; + nnz in packed mode)
 loss.background black | color (noise: use the reference loop). The fit-time smoothness hook (anchored_3dgs.SmoothPenalty, config
-`smooth`) is supported: its term is computed on the same raw subset and added at the same point of the step as in the reference.
+`smooth`; also anchored_3dgs.ScaleReg / a list of penalties, via anchored_3dgs.penalty_term) is supported: its term is computed on the same raw subset and added at the same point of the step as in the reference.
 API: CombinedStep / FinetuneStep (one optimizer step each), fit_combined / finetune (drop-ins for anchored_3dgs's), view_index,
 gather_raw / activate / gather_view, rasterize."""
 
@@ -142,7 +142,7 @@ class CombinedStep(_Step):
 
   def step(self, it, sv, cam, bg, smooth=None):
     raw = gather_raw(self.params, *self.views[sv])
-    extra = None if smooth is None else (lambda: smooth.term(_pen_params(raw), sv, "combined", it, smooth.factor(it, self.steps)))
+    extra = None if smooth is None else (lambda: an.penalty_term(smooth, _pen_params(raw), sv, "combined", it, self.steps))
     return self._optimize(raw, it, cam, bg, extra)
 
 
@@ -159,7 +159,7 @@ class FinetuneStep(_Step):
 
   def step(self, it, cam, bg, smooth=None, view=None):
     raw = flat_raw(self.params)
-    extra = None if smooth is None else (lambda: smooth.term(_pen_params(raw), view, "finetune", it))
+    extra = None if smooth is None else (lambda: an.penalty_term(smooth, _pen_params(raw), view, "finetune", it))
     return self._optimize(raw, it, cam, bg, extra)
 
 

@@ -807,6 +807,8 @@ def main(cfg: DictConfig) -> None:
     raise SystemExit("set exactly one of mesh_index (one mesh) and mesh_indices (a list, or all)")
   if cfg.get("mesh_index") is not None and cfg.get("packed") is not None:
     raise SystemExit("packed needs mesh_indices")
+  if an.smooth_active(cfg) or an.scale_reg_active(cfg):   # the batched loop has no penalty hook: refuse instead of dropping it
+    raise SystemExit("fit_batched: the fit-time smooth / scale_reg penalties are not batched; use fit_anchored.py")
   fit_shard(cfg)
 
 
