@@ -46,6 +46,7 @@ import json
 import logging
 import math
 import os
+import random
 import time
 import sys
 import typing
@@ -167,6 +168,67 @@ def fill_on_device(dm):
   for ds in [getattr(dm, "train_ds", None), *(getattr(dm, "val_datasets", None) or {}).values()]:
     if isinstance(ds, gs_diffusion.GridTargetDataset):
       ds.fill_in_loader = False
+
+
+RNG_STATE_KEY = "rng_state"   # the checkpoint's global random states (GSLightningModule.on_save_checkpoint)
+
+
+def rng_state():
+  """The process's global random states -- torch's CPU generator, every CUDA device's, numpy's legacy one, Python's `random` -- as
+  tensors and numbers (a checkpoint entry torch.load reads with weights_only too)."""
+  _, keys, pos, has_gauss, gauss = np.random.get_state()
+  version, mt, py_gauss = random.getstate()
+  return {"torch": torch.get_rng_state(),
+          "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+          "numpy": {"keys": torch.from_numpy(np.asarray(keys, np.int64)), "pos": int(pos), "has_gauss": int(has_gauss),
+                    "cached_gaussian": float(gauss)},
+          "python": {"version": int(version), "state": torch.tensor(mt, dtype=torch.int64), "gauss": py_gauss}}
+
+
+def set_rng_state(state):
+  """Restores rng_state()'s states (CUDA: the devices both have; the others' stay as they are)."""
+  torch.set_rng_state(state["torch"])
+  cuda = list(state.get("cuda") or [])
+  if cuda and torch.cuda.is_available():
+    for i in range(min(len(cuda), torch.cuda.device_count())):
+      torch.cuda.set_rng_state(cuda[i], i)
+  n = state["numpy"]
+  np.random.set_state(("MT19937", n["keys"].numpy().astype(np.uint32), int(n["pos"]), int(n["has_gauss"]), float(n["cached_gaussian"])))
+  p = state["python"]
+  random.setstate((int(p["version"]), tuple(int(v) for v in p["state"].tolist()), p["gauss"]))
+
+
+def resume_seed(seed, global_step):
+  """The seed a resume from a checkpoint without RNG state reseeds torch / numpy / random with: a function of the run's torch seed
+  (torch_seed) and the checkpoint's global step -- a new stream for every resumed step, never the first segment's (which started
+  from torch.manual_seed(seed) itself)."""
+  return int(np.random.SeedSequence([int(seed) & 0xFFFFFFFF, int(global_step), 0x726E67]).generate_state(1)[0])
+
+
+def reseed_all(seed):
+  torch.manual_seed(seed)   # (also every CUDA device's)
+  np.random.seed(seed)
+  random.seed(seed)
+
+
+def restore_rng(cfg, checkpoint):
+  """A resumed run's global random states (GSLightningModule.on_load_checkpoint: before Lightning builds the training iterator, whose
+  sampler permutation and workers' base seed come from torch's global generator): the checkpoint's own (rng_state), or for a
+  checkpoint written before they were saved, torch / numpy / random reseeded from (torch_seed, its global_step) with a warning --
+  never the first segment's streams again (main() seeds torch with torch_seed alone, so without this a resume replays segment 1's
+  data order, targets, timesteps and noise). A dict without "global_step" (not a Lightning training checkpoint): nothing."""
+  state = checkpoint.get(RNG_STATE_KEY)
+  if state is not None:
+    set_rng_state(state)
+    log.info("resume: the checkpoint's random states restored (torch, %d CUDA, numpy, random)", len(state.get("cuda") or []))
+    return
+  if "global_step" not in checkpoint:
+    return
+  seed = resume_seed(torch_seed(cfg), checkpoint["global_step"])
+  reseed_all(seed)
+  log.warning("resume: the checkpoint has no random states (written before they were saved): torch / numpy / random reseeded "
+              "with %d = f(torch_seed %d, global_step %d) -- a fresh stream, not the first segment's draws again", seed,
+              torch_seed(cfg), int(checkpoint["global_step"]))
 
 
 def dead_kw(cfg, batch, device):
@@ -911,6 +973,9 @@ class GSLightningModule(pl.LightningModule):
     # it explicitly so it keeps climbing (not resetting to 0) across resume.
     checkpoint["views_seen"] = self.views_seen
     checkpoint["pixels_seen"] = self.pixels_seen
+    # the global random states (data order, the workers' seeds, timesteps, noise, condition dropout, ...): a resume continues them
+    # instead of starting the first segment's streams again (on_load_checkpoint). Reading them draws nothing.
+    checkpoint[RNG_STATE_KEY] = rng_state()
     if diffusion_enabled(self.cfg):
       checkpoint["x0_encoding"] = x0_encoding(self.cfg)   # the x0 statistics in state_dict are this encoding's
       checkpoint["x0_dead_slots"] = dead_slots(self.cfg)   # ... and over these slots (diffusion.dead_slots)
@@ -963,6 +1028,7 @@ class GSLightningModule(pl.LightningModule):
       self.spike_skip.load_state_dict(checkpoint["spike_skip"])
     if self.cfg.get("reset_scheduler"):
       checkpoint["lr_schedulers"] = []   # Lightning then restores no scheduler state: the config's scheduler stays as built
+    restore_rng(self.cfg, checkpoint)
 
   def on_fit_start(self):
     if self.spike_skip is not None and self.spike_skip.factor is not None and self.trainer.world_size > 1:
