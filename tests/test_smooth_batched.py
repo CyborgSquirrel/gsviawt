@@ -69,6 +69,13 @@ def test_batches_of():
     assert ns == sorted(ns)
 
 
+def test_batches_of_never_mixes_fit_configs():
+  gs = [{"grid": _G(n), "v": i, "fit_key": "a" if i % 3 else "b"} for i, n in enumerate([50, 10, 40, 30, 20, 60, 70])]
+  bs = sb.batches_of(gs, 4, 1e9)
+  assert sorted(g["v"] for b in bs for g in b) == list(range(7))
+  assert all(len({g["fit_key"] for g in b}) == 1 for b in bs)
+
+
 def test_lr_multiplier():
   assert sb.lr_multiplier(None, 5, 10) == 1.0
   for shape in ("linear", "cos"):

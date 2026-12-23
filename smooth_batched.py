@@ -18,8 +18,8 @@ All grids of a batch share the mesh: the same scene_extent (offset lr), cameras 
 
 Step functions: smooth_fast.py's fused penalty_b / photometric_b / AdamW (fast_step=true, default) or the plain batched
 references in this file (fast_step=false). The batch renders unpacked: gsplat 1.5.3's packed mode is wrong for batch index > 0.
-Equivalence (bla/smooth_speed/throughput/README.md): batched vs sequential with the same streams differ like two sequential
-reruns (gsplat's atomics); the 9 sweep grids reproduce the sweep's 1000-step (a) 50 % floors (ratio 1.00) and PSNRs (+0.000 dB).
+lam is calibrated with the reference photometric (as one_grid does), so it equals smooth_finetune's. A mesh's grids are batched
+only with grids of the same fit config. Equivalence: bla/smooth_speed/throughput/README.md.
 
     python smooth_batched.py grids=<shard>/anchored_wd0.3_rbg/grids.h5 source_h5=<render.h5> \
         out_dir=<shard>/anchored_wd0.3_rbg_smooth50 shard_id=4 [batch_size=16 max_gaussians=3e6] [worker=0 num_workers=1]
@@ -264,7 +264,8 @@ def calib_b(bt, cams, keys, fit, s, pc):
   for i in range(n):
     ci = torch.full((bt.B,), i, device=dev, dtype=torch.int64)
     rgb, alpha = render_raw(bt, cams.viewmat[ci], cams.K[ci], cams.W, cams.H)
-    L += photometric_b(rgb, alpha, cams.gt[ci], cams.alpha[ci], bg[i], ld)
+    # always the reference photometric (one_grid's L0 uses an.photometric even with fast_step): lam identical to smooth_finetune
+    L += _photometric_b_ref(rgb, alpha, cams.gt[ci], cams.alpha[ci], bg[i], ld)
   P0, parts0 = penalty_b(bt, s, pc.delta, pc.weights, pc.cull)
   return L / n, P0, parts0
 
@@ -324,25 +325,28 @@ def prepare_mesh(cfg, m, index, names, out, held):
       raise RuntimeError(f"{name}: scene_extent {g.attrs['scene_extent']} != {scene_extent}")
     geo = sf.view_geo(views[v], g, cfg.k_surf, torch.device("cpu"))
     grids.append({"v": v, "name": name, "ref": ref, "grid": g, "fit": fit, "geo": geo, "row": ref.row})
-  fit0 = json.dumps(sf.OmegaConf.to_container(grids[0]["fit"]), sort_keys=True)
-  for gr in grids[1:]:
-    if json.dumps(sf.OmegaConf.to_container(gr["fit"]), sort_keys=True) != fit0:
-      raise RuntimeError(f"mesh {m}: the grids' fit configs differ ({gr['name']}); a batch needs one config")
+  for gr in grids:   # batches never mix fit configs (batches_of groups by this key)
+    gr["fit_key"] = json.dumps(sf.OmegaConf.to_container(gr["fit"]), sort_keys=True)
   return {"m": m, "rows": rows, "train": train, "views": views, "scene_extent": scene_extent, "grids": grids,
           "sec_prep": time.perf_counter() - t}
 
 
 def batches_of(grids, batch_size, max_gaussians):
-  """grids sorted by Gaussian count, cut greedily into batches of <= batch_size grids with B x Nmax <= max_gaussians."""
-  order = sorted(grids, key=lambda g: len(g["grid"].idx[0]))
-  out, cur = [], []
-  for g in order:
-    n = len(g["grid"].idx[0])
-    if cur and (len(cur) >= batch_size or (len(cur) + 1) * n > max_gaussians):
-      out.append(cur); cur = []
-    cur.append(g)
-  if cur:
-    out.append(cur)
+  """grids grouped by fit config (g["fit_key"], if present: a batch shares one config), each group sorted by Gaussian count
+  and cut greedily into batches of <= batch_size grids with B x Nmax <= max_gaussians."""
+  groups = {}
+  for g in grids:
+    groups.setdefault(g.get("fit_key"), []).append(g)
+  out = []
+  for key in sorted(groups, key=str):
+    cur = []
+    for g in sorted(groups[key], key=lambda g: len(g["grid"].idx[0])):
+      n = len(g["grid"].idx[0])
+      if cur and (len(cur) >= batch_size or (len(cur) + 1) * n > max_gaussians):
+        out.append(cur); cur = []
+      cur.append(g)
+    if cur:
+      out.append(cur)
   return out
 
 
