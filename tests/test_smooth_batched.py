@@ -105,3 +105,30 @@ def test_fast_penalty_b_matches_ref():
       assert torch.allclose(grads[0][k], grads[1][k], rtol=1e-4, atol=1e-6), k
   finally:
     smooth_fast.set_compile(True)
+
+
+def test_stored_lam(tmp_path):
+  """lam_from: the stored run's lam for the same grid (name / row / mesh / view, L0 to rtol); anything else refused."""
+  import json
+  import pytest
+  (tmp_path / "_smooth").mkdir()
+  info = {"name": "mesh3_view7.h5", "row": 157, "mesh": 3, "view": 7, "L0": 0.0031, "lam": 0.00123}
+  (tmp_path / "_smooth" / "mesh3_view7.json").write_text(json.dumps(info))
+  g = {"name": "mesh3_view7.h5", "row": 157, "v": 7}
+  assert sb.stored_lam(str(tmp_path), g, 3, 0.0031 * (1 + 1e-6), 1e-4) == 0.00123
+  with pytest.raises(RuntimeError, match="L0"):
+    sb.stored_lam(str(tmp_path), g, 3, 0.0032, 1e-4)
+  with pytest.raises(RuntimeError, match="view"):
+    sb.stored_lam(str(tmp_path), {**g, "v": 8}, 3, 0.0031, 1e-4)
+  with pytest.raises(RuntimeError, match="mesh"):
+    sb.stored_lam(str(tmp_path), g, 4, 0.0031, 1e-4)
+  with pytest.raises(RuntimeError, match="missing"):
+    sb.stored_lam(str(tmp_path), {**g, "name": "mesh3_view8.h5"}, 3, 0.0031, 1e-4)
+
+
+def test_lam_from_default_off():
+  """the config's default keeps every grid's own calibration (lam_from null)."""
+  from omegaconf import OmegaConf
+  import os
+  cfg = OmegaConf.load(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "conf", "smooth_batched.yaml"))
+  assert cfg.lam_from is None and cfg.frac == 0.5

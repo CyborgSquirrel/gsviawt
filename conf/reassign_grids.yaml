@@ -1,0 +1,45 @@
+# Config for reassign_grids.py -- see its docstring and slot_sort.py. Defaults = the slot-reassignment study's "b_ms r=3"
+# (bla/slot_reassign/ms/README.md): multi-scale (b) sort, pair distances 1 / 2 / 4, lam 0.5, move radius 3.
+defaults:
+  - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: none
+
+mode: sort            # sort | pack | check
+grids: ???            # the input packed grids file (only read)
+source_h5: ???        # its render file
+out_dir: ???          # <out_dir>/grids_sparse/ (staging), <out_dir>/_sort/ (per-grid permutation + log), <out_dir>/grids.h5 (packed)
+shard_id: 0           # an int in the seeds ([seed, shard_id, mesh, view, variant code])
+variant: b_ms         # b_ms ("b_ms r=3") | d ("(d) min distance") | stored (identity: a copy, for controls)
+r: 3                  # b_ms: Chebyshev move radius
+lam: 0.5              # b_ms: unary lam |offset| / footprint
+scales: [1, 2, 4]     # b_ms: pair distances
+seed: 0
+worker: 0             # sort: this process does the sorted meshes [worker::num_workers]
+num_workers: 1
+meshes: null          # null: every mesh of the grids file; or a list (a subset)
+views: null           # null: every view of those meshes in the grids file; or a list (a subset, e.g. [0])
+deadline: null        # unix seconds (the Slurm job's end): no grid is started after deadline - margin_s (exit 0, resumable)
+margin_s: 120
+depth_size: 504       # the source view's depth peel as the training reads it (data.depth_size)
+num_layers: 6
+device: cuda
+threads: 4
+code_tag: null        # recorded in every grid's slot_sort attr (e.g. the commit)
+
+delete_staging: true  # pack: delete grids_sparse/ once grids.h5 is verified
+n_check: 12           # check: grids re-read + rendered
+check_grids: null     # check: the sorted packed file (null: <out_dir>/grids.h5)
+held_views: [45, 46, 47, 48, 49]
+k_surf: 2.0           # check: (view_geo's pair test; unused by the render)
+render_tol: 0.00392   # check: max |pixel difference| (held-out views, [0, 1] RGB) sorted vs input: under 1/255 (the Gaussians
+                      # are the same, bit for bit; gsplat composites depth ties in another order)
+psnr_tol_db: 1.0e-3   # check: |held-out PSNR sorted - input| per grid (mean over the held-out views)
+mean_tol_fp: 1.0e-3   # check: max |decoded mean difference| in pixel footprints
+
+hydra:
+  job:
+    chdir: false
+  output_subdir: null
+  run:
+    dir: .

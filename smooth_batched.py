@@ -24,6 +24,10 @@ only with grids of the same fit config. Equivalence: bla/smooth_speed/throughput
     python smooth_batched.py grids=<shard>/anchored_wd0.3_rbg/grids.h5 source_h5=<render.h5> \
         out_dir=<shard>/anchored_wd0.3_rbg_smooth50 shard_id=4 [batch_size=16 max_gaussians=3e6] [worker=0 num_workers=1]
     then smooth_finetune.py ... mode=pack / mode=validate (or mode=pack|validate here: the same functions)
+
+lam_from=<a finished fine-tune's out_dir> (default null: every grid's own calibration): each grid's lam is taken from that run's
+_smooth/<name>.json (stored_lam) -- for fine-tuning a slot-sorted copy (reassign_grids.py) of that run's input grids with the
+lam of the unsorted grid (the slot-sort study's recipe); the own calibration is logged as lam_own.
 """
 
 import json
@@ -424,6 +428,24 @@ def _write_one(out, src, rows, record, info, t_start):
 
 # ---------------------------------------------------------------------------------------------------------------- run
 
+def stored_lam(lam_from, g, m, L0, rtol):
+  """lam_from (a finished fine-tune's out_dir): grid g's lam = that run's (its _smooth/<name>.json) instead of this grid's own
+  calibration -- for a render-exact rearrangement of that run's input grid (a slot sort), whose penalty P0 differs (the pairs are
+  slot neighbours) but whose photometric loss does not: the json must be the same grid (name, row, mesh, view) and its start
+  photometric L0 equal this grid's to rtol."""
+  p = os.path.join(lam_from, "_smooth", g["name"][:-3] + ".json")
+  if not os.path.exists(p):
+    raise RuntimeError(f"lam_from: {p} missing")
+  with open(p) as f:
+    info = json.load(f)
+  for k, want in (("name", g["name"]), ("row", int(g["row"])), ("mesh", int(m)), ("view", int(g["v"]))):
+    if info[k] != want:
+      raise RuntimeError(f"lam_from {p}: {k} {info[k]!r} != {want!r}")
+  if not abs(float(info["L0"]) - L0) <= rtol * abs(float(info["L0"])):
+    raise RuntimeError(f"lam_from {p}: L0 {info['L0']:.7g} != this grid's {L0:.7g} (rtol {rtol}): not the same Gaussians?")
+  return float(info["lam"])
+
+
 def run_batch(cfg, sh, D, gs, cams, held_cams, s, pc, device, out, writer):
   """one batch of grids of mesh D["m"]: calibrate, fine-tune, PSNR before / after, queue the writes. -> list of info dicts"""
   t0 = time.perf_counter()
@@ -439,7 +461,10 @@ def run_batch(cfg, sh, D, gs, cams, held_cams, s, pc, device, out, writer):
   L0, P0, parts0 = calib_b(bt, cams, keys, fit, s, pc)
   held0, anc0 = psnr_all(bt, held_cams, anchor_j, cams)
   L0c, P0c = L0.cpu().numpy(), P0.cpu().numpy()
-  lam_l = [sf.calibrate_lam(cfg.frac, float(a), float(b), cfg.min_p0) for a, b in zip(L0c, P0c)]
+  lam_own = [sf.calibrate_lam(cfg.frac, float(a), float(b), cfg.min_p0) for a, b in zip(L0c, P0c)]
+  lam_from = cfg.get("lam_from")
+  lam_l = lam_own if not lam_from else [stored_lam(lam_from, g, m, float(L0c[b]), float(cfg.lam_from_l0_rtol))
+                                        for b, g in enumerate(gs)]
   lam = torch.tensor(lam_l, device=device, dtype=torch.float32)
   steps = int(cfg.steps)
   cam_seq, bg_seq = draw_streams(keys, cfg.seed, len(cams), steps, device)
@@ -460,7 +485,8 @@ def run_batch(cfg, sh, D, gs, cams, held_cams, s, pc, device, out, writer):
     gr = g["grid"]
     info = {"name": g["name"], "row": g["row"], "mesh": m, "view": g["v"], "N": bt.N[b], "pairs": g["geo"].n_pairs,
             "pairs_all": g["geo"].n_pairs_all, "L0": float(L0c[b]), "P0": float(P0c[b]),
-            "parts0": {k: float(v[b]) for k, v in parts0.items()}, "lam": lam_l[b], "P_end": float(P1[b]),
+            "parts0": {k: float(v[b]) for k, v in parts0.items()}, "lam": lam_l[b], "lam_own": lam_own[b],
+            "lam_source": os.path.abspath(lam_from) if lam_from else "own", "P_end": float(P1[b]),
             "parts_end": {k: float(v[b]) for k, v in parts1.items()},
             "photo_last100": float(photo[-100:, b].mean()) if len(photo) else None,
             "psnr_before": {"held": held0[b].tolist(), "anchor": float(anc0[b])},
@@ -473,6 +499,8 @@ def run_batch(cfg, sh, D, gs, cams, held_cams, s, pc, device, out, writer):
               "cull": pc.cull, "lam": lam_l[b], "L0": float(L0c[b]), "P0": float(P0c[b]), "seed": int(cfg.seed),
               "source_grids": g["ref"].path, "code": cfg.code_tag, "driver": "smooth_batched", "batch_size": B, "fast_step": _FAST[0], "render_packed": False,
               "lr_schedule": sf.OmegaConf.to_container(cfg.lr_schedule) if cfg.get("lr_schedule") else None}
+    if lam_from:   # (only then: the default run's record stays as it was)
+      record.update({"lam_source": os.path.abspath(lam_from), "lam_own": lam_own[b]})
     src = grid_io.packed_file(g["ref"].path)[g["ref"].group]
     writer.submit(lambda src=src, rows=rows, record=record, info=info: _write_one(out, src, rows, record, info, t0))
     infos.append(info)

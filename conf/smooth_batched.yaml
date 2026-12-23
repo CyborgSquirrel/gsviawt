@@ -23,6 +23,9 @@ max_gaussians: 3.0e+6 # and B x Nmax (padded Gaussians of a batch) at most this 
 lr_schedule: null     # null = the reference's lrs; {boost: k, shape: linear|cos|const}: every lr x (k -> 1) over the run
 frac: 0.5             # lam = frac * L0 / P0 per grid (the penalty is frac of the stored grid's photometric loss at the start)
 min_p0: 1.0e-8        # P0 below this (no pairs): lam = 0 (plain fine-tune)
+lam_from: null        # null: lam from the calibration above; or a finished fine-tune's out_dir: each grid's lam = that run's
+                      # (_smooth/<name>.json; for a slot-sorted copy of its input grids: same Gaussians, different pairs)
+lam_from_l0_rtol: 1.0e-4   # lam_from: that run's start photometric L0 must equal this grid's to this relative tolerance
 delta: 1.0            # Huber delta (in dataset-std units)
 k_surf: 2.0           # same-surface pairs: |z_i - z_j| <= k_surf * min footprint
 cull: -5.54           # opacity pairs with a logit below this (gsplat's 1/255 cull) are dropped
