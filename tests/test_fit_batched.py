@@ -336,7 +336,7 @@ def _e2e_cfg(h5, out, **kw):
   return OmegaConf.merge(cfg, kw)
 
 
-@pytest.mark.parametrize("fast,smooth", [(False, 0.0), (True, 0.0), (False, 0.5), (True, 0.5), (False, "scale")])
+@pytest.mark.parametrize("fast,smooth", [(False, 0.0), (True, 0.0), (False, 0.5), (True, 0.5), (False, "scale"), (False, "per_mesh")])
 def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
   """fit_batched.fit_shard (2 meshes per combined batch, 2 views per fine-tune batch, merge in a worker process, pack) writes the
   grids fit_anchored.py writes (toy rasterizer, CPU: deterministic), the regression scores, DONE markers, then packs + cleans."""
@@ -349,14 +349,22 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
   ref_root, bat_root = tmp_path / "ref", tmp_path / "bat"
   # the fit-time penalty hooks: smooth (off at lam 0), or smooth + scale_reg together
   sm = ({"smooth": {"lam": 0.5, "ramp": 0.3}, "scale_reg": {"terms": [{"kind": "quad", "k": 1.0, "lam": 0.1}], "ramp": 0.2}}
-        if smooth == "scale" else {"smooth": {"lam": smooth, "ramp": 0.3}})
+        if smooth == "scale" else {"smooth": {"lam": smooth, "ramp": 0.3}} if smooth != "per_mesh" else {})
+  # per_mesh: every mesh its own per-view lams through the {M} template (shard mode); the reference gets each mesh's table as an
+  # explicit lam_views mapping, so a batched mesh using another mesh's lams would show
+  lam_of = {M: {v: 0.2 * (M + 1) + 0.05 * v for v in range(4)} for M in range(3)}
+  if smooth == "per_mesh":
+    for M in range(3):
+      (tmp_path / f"lam_mesh{M}.json").write_text(json.dumps({str(v): x for v, x in lam_of[M].items()}))
   for M in range(3):
-    c = _e2e_cfg(h5, ref_root, mesh_index=M, **sm)
+    ref_sm = {"smooth": {"lam_views": lam_of[M]}} if smooth == "per_mesh" else sm
+    c = _e2e_cfg(h5, ref_root, mesh_index=M, **ref_sm)
     for k in ("mesh_indices", "packed", "batch"):
       c.pop(k)
     fa.main.__wrapped__(c)
   cfg = _e2e_cfg(h5, bat_root, mesh_indices="all", packed=str(tmp_path / "grids.h5"),
-                 batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True}, **sm)
+                 batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True},
+                 **({"smooth": {"lam_views": str(tmp_path / "lam_mesh{M}.json")}} if smooth == "per_mesh" else sm))
   fb.fit_shard(cfg)
   assert os.path.exists(tmp_path / "grids.h5") and not os.path.exists(bat_root / "grids_sparse")
   idx, _, _ = grid_io.read_packed_index(str(tmp_path / "grids.h5"))

@@ -90,6 +90,30 @@ def test_lams_per_view(tmp_path):
   assert an.smooth_lams(cfg, [0, 3, 7]) == [0.001, 0.0, 0.004]
 
 
+def test_lams_per_mesh_template(tmp_path):
+  (tmp_path / "lam_mesh5.json").write_text('{"0": 0.001, "3": 0.002, "7": 0.004}')
+  (tmp_path / "lam_mesh6.json").write_text('{"0": 0.01, "7": 0.03}')
+  tpl = str(tmp_path / "lam_mesh{M}.json")
+  cfg = smooth_cfg(lam_views=tpl)
+  assert an.smooth_active(cfg)
+  OmegaConf.update(cfg, "mesh_index", 5, force_add=True)
+  assert an.smooth_lams(cfg, [0, 3, 7]) == [0.001, 0.002, 0.004]
+  # a template file must list every training view (no silent fallback to smooth.lam)
+  OmegaConf.update(cfg, "mesh_index", 6, force_add=True)
+  with pytest.raises(SystemExit, match="no lam for training views"):
+    an.smooth_lams(cfg, [0, 3, 7])
+  assert an.smooth_lams(cfg, [0, 7]) == [0.01, 0.03]
+  OmegaConf.update(cfg, "mesh_index", None, force_add=True)
+  with pytest.raises(SystemExit, match="mesh_index is not set"):
+    an.smooth_lams(cfg, [0, 7])
+  # the command-line form (quoted, so Hydra's grammar keeps the braces) gives the same string
+  import os
+  from hydra import compose, initialize_config_dir
+  with initialize_config_dir(version_base=None, config_dir=os.path.join(os.path.dirname(an.__file__), "conf")):
+    c = compose("fit_batched", overrides=[f'smooth.lam_views="{tpl}"', "hdf5_path=x", "output_dir=y", "mesh_indices=all"])
+  assert c.smooth.lam_views == tpl
+
+
 def test_ramp_factor(tmp_path):
   views = views_of(tmp_path, 1)
   sp = an.SmoothPenalty(views, [1.0], smooth_cfg(lam=1.0, ramp=0.3), CPU)

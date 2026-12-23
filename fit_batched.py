@@ -551,7 +551,7 @@ def run_group(hs, cfg, bc, steps_fn, device, writer):
     # the fit-time penalties, as fit_anchored builds them (in the setup only when on): a list for an.penalty_term
     pens, ft_pens = [], []
     if an.smooth_active(cfg):
-      lams = an.smooth_lams(cfg, h["train"])
+      lams = an.smooth_lams(h["cfg"], h["train"])   # (h["cfg"]: this mesh_index, for a {M} template)
       h["setup"]["smooth"] = {**OmegaConf.to_container(cfg.smooth, resolve=True), "lams": lams}
       sp = an.SmoothPenalty(h["views"], lams, h["cfg"], device)
       pens.append(sp)

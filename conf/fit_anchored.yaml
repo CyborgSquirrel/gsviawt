@@ -59,6 +59,8 @@ smooth:
   lam: 0.0              # lam of every view (0 and no lam_views = off)
   lam_views: null       # {local view: lam} (or a json file of one) overriding lam per view, e.g. smooth_finetune's calibrated
                         # lam of each view's grid (_smooth/<grid>.json "lam")
+                        # a json path with {M} = a per-mesh template (fit_batched shard mode), {M} <- mesh_index; that file
+                        # must list every training view. On the command line quote it: 'smooth.lam_views="/d/mesh{M}.json"'
   ramp: 0.0             # combined fit: lam ramps linearly 0 -> lam over the first ramp x combined.steps (0: full from step 1)
   finetune: true        # also during the per-view fine-tune (that view's lam, no ramp)
   delta: 1.0            # = smooth_finetune.yaml's delta / k_surf / cull / weights / std
