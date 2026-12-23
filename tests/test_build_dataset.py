@@ -117,8 +117,8 @@ def test_run_shard_render_reject_and_manifest(env, monkeypatch):
   render, finish, calls = fake_render(fail_first=(1,))
   monkeypatch.setattr(bd.render_queue, "render", render)
   monkeypatch.setattr(bd.render_queue, "finish", finish)
-  import fit_anchored
-  monkeypatch.setattr(fit_anchored, "fit_shard", fake_fit_shard)
+  import fit_batched
+  monkeypatch.setattr(fit_batched, "fit_shard", fake_fit_shard)
   monkeypatch.setattr(b, "ensure_downloader", lambda: None)
   monkeypatch.setattr(glb_download, "hf_paths", lambda d: {})
   bd.run_downloader(cfg, ds, passes=1)   # the GLBs of the window (from the local pool)

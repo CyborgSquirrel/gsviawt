@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Continuous 3DGS dataset builder: walks the TRELLIS CSV in row order and grows the dataset shard by shard (download ->
 render -> fit + pack), until target_meshes. Config: conf/build_dataset.yaml (the renderer's config under `render`, the fitter's
-under `fit`, named as in render_queue.py / fit_anchored.py, + the builder's own keys).
+under `fit`, named as in render_queue.py / fit_batched.py, + the builder's own keys).
 
     python build_dataset.py                    # the builder (mode=build); rerun = continue, after a kill at any point
     python build_dataset.py mode=download      # the CPU-only downloader on its own (the builder starts one if none runs)
@@ -17,7 +17,7 @@ Layout under out_root:
   shard<k>/render.h5            the render (render_queue.py; meshes rejected at render are in its failed_mesh_indices)
   shard<k>/render_list.txt      the GLBs handed to render_queue (the members not rejected at download, in order)
   shard<k>/render_work/logs/    the Blender worker logs (queue.db lives there while the shard renders)
-  shard<k>/fit/_anchored/mesh<M>/  regression.json, timing.json, DONE (fit_anchored.py shard mode)
+  shard<k>/fit/_anchored/mesh<M>/  regression.json, timing.json, DONE (fit_batched.py shard mode)
   shard<k>/grids.h5             the packed grids (grid_io packed layout)
   shard<k>/logs/fit.log, timing.json (the builder's wall time per stage, accumulated over runs; killed segments not counted)
   logs/build.log, logs/download.log; tmp/ (TMPDIR of the builder; tmp/blender: the Blender workers', emptied on start)
@@ -25,7 +25,7 @@ Layout under out_root:
 Per shard (strictly sequential): pick members (the next CSV rows that are in no skip list, no shard and not in bad_meshes.csv)
 -> wait for their GLBs (the downloader prefetches download_ahead shards ahead) -> render_queue on the members -> a member the
 downloader or the renderer rejects goes to bad_meshes.csv and the next CSV row is appended, downloaded and rendered, until
-shard_size meshes rendered -> merge (kill-safe) -> fit_anchored shard mode (fit every rendered mesh, pack into grids.h5) ->
+shard_size meshes rendered -> merge (kill-safe) -> fit_batched shard mode (fit every rendered mesh, pack into grids.h5) ->
 manifest -> next shard. A fit error stops the builder (a mesh that rendered must fit: fix it, rerun; DONE meshes are skipped).
 All state is derived from the config and the files above: no ledger. The target counts the meshes of the skip lists (the 300
 existing ones): target_meshes - |skip-list uids| new meshes are built.
@@ -464,14 +464,15 @@ class Builder:
       if os.path.exists(p):
         os.remove(p)   # render bookkeeping only lives while the shard renders (the logs stay)
 
-    # fit + pack (fit_anchored shard mode); a fit error is a bug: it propagates and stops the builder
-    import fit_anchored
+    # fit + pack (fit_batched shard mode: fit_anchored's fit, batch.meshes meshes per step; same outputs / DONE markers / packing
+    # as fit_anchored's shard mode, so either resumes the other's state); a fit error is a bug: it propagates and stops the builder
+    import fit_batched
     handler = logging.FileHandler(os.path.join(d, "logs", "fit.log"))
     handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     logging.getLogger().addHandler(handler)
     t0 = time.time()
     try:
-      fit_anchored.fit_shard(self.fit_cfg(k))
+      fit_batched.fit_shard(self.fit_cfg(k))
     except BaseException as e:
       if not isinstance(e, (KeyboardInterrupt, SystemExit)) or isinstance(e, SystemExit) and e.code not in (0, 143):
         log.exception("FIT ERROR in shard %d (%s; the mesh is the last '=== mesh' line in %s): %r. A rendered mesh must fit, "

@@ -1,6 +1,6 @@
 # Config for build_dataset.py -- the continuous 3DGS dataset builder (see its docstring). The renderer's config
-# (objaverse.yaml, as render_queue.py takes it) is mounted under `render`, the fitter's (fit_anchored.yaml) under `fit`, so
-# every option is available and named as in the standalone scripts, e.g.
+# (objaverse.yaml, as render_queue.py takes it) is mounted under `render`, the fitter's (fit_batched.yaml = fit_anchored.yaml +
+# `batch`) under `fit`, so every option is available and named as in the standalone scripts, e.g.
 #   python build_dataset.py render.width=504 render.view_strategy.num_views=50 fit.loss.background=color
 # (a config group of the renderer is chosen with its package: view_strategy@render.view_strategy=turntable). The builder sets
 # per shard: render.output_path / queue_dir / queue_tmpdir / mesh_strategy / queue_retry_failed and fit.hdf5_path /
@@ -8,7 +8,7 @@
 # (shard2 / shard3: bla/shard2/overnight_fit_then_shard3.sh; fit as scripts/fit_anchored_cluster.sbatch + loss.background=color).
 defaults:
   - objaverse@render
-  - fit_anchored@fit
+  - fit_batched@fit
   - override view_strategy@render.view_strategy: random-views
   - override mesh_strategy@render.mesh_strategy: list
   - _self_
@@ -71,6 +71,10 @@ fit:
   regression:
     held_views: [45, 46, 47, 48, 49]
   save_dense: false
+  batch:               # fit_batched: the validated setting (bla/fit_speed/throughput/README.md)
+    meshes: 4
+    finetune: 15
+    procs: 1
 
 hydra:
   job:
