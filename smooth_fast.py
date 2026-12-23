@@ -6,7 +6,7 @@
     dynamic shapes (one compile per process, not per grid). Batched over B grids (padded pairs) or single (B = 1).
   - photometric: colour-background compositing + L1 + D-SSIM per image in one compiled function; D-SSIM's five 11x11 grouped
     convs as one separable (11x1, 1x11) grouped conv over the 15 stacked channels (gaussian_window is an outer product, so the
-    same window; it is also closer to a float64 D-SSIM than the 11x11 cuDNN conv)
+    same window)
   - optimizer: one fused AdamW over the five params (param groups; weight decay only on the offsets; AdamW with wd 0 == Adam)
   - nothing reads back to the host inside the loop except gsplat's own packed-mode allocation sizes
 API: finetune(...) = smooth_finetune.finetune's loop (same arguments + packed); FastPenalty(geo, s, delta, weights, cull)(flat) ->
@@ -218,6 +218,11 @@ def _g1(dev):
 def photometric_b(rgb, alpha, gt, gt_alpha, bg, lambda_dssim):
   """Batched: rgb (B,H,W,3), alpha (B,H,W,1) raw gsplat outputs, gt (B,H,W,3), gt_alpha (B,H,W,1), bg (B,3) -> (B,) per-image
   (1 - l) L1 + l D-SSIM of the render and GT composited over bg (the reference's step_target colour + photometric)."""
+  if rgb.shape[0] > 1 and _COMPILE["on"]:
+    # one graph for every B > 1 (dynamo would otherwise specialize each new batch size and fall back to eager after 8);
+    # B == 1 stays its own specialized graph
+    for t in (rgb, alpha, gt, gt_alpha, bg):
+      torch._dynamo.mark_dynamic(t, 0)
   return _photometric_c(rgb, alpha, gt, gt_alpha, bg, _g1(rgb.device), float(lambda_dssim))
 
 

@@ -247,7 +247,7 @@ def psnr_views(p, cams, ids):
 def finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, fast=True, packed=True):
   """anchored_3dgs.finetune + lam * penalty, in place. -> (photometric (steps,), penalty (steps,)) numpy.
   fast: smooth_fast.finetune (same math and random draws, fused / compiled / sync-free step, ~2x faster); False: the reference
-  loop below. packed: gsplat packed mode (fast path only; False is ~10 % faster on one camera, same result to float noise)."""
+  loop below. packed: gsplat packed mode (fast path only; False: 5-12 % less GPU time per step, same result to float noise)."""
   if fast:
     import smooth_fast
     return smooth_fast.finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, packed=packed)
