@@ -251,8 +251,8 @@ def fit_combined_b(jobs, cfg, scene_extents, steps_fn, device, log_every=1000, s
         if sm is None:
           continue
         v = int(SVh[it - 1, b]); n = int(counts[b][v])
-        t = sm.term({"means": means[b, :n], "scales": scales[b, :n], "quats": quats[b, :n], "opacities": opac[b, :n]}, v,
-                    "combined", it, sm.factor(it, steps))
+        t = an.penalty_term(sm, {"means": means[b, :n], "scales": scales[b, :n], "quats": quats[b, :n], "opacities": opac[b, :n]},
+                            v, "combined", it, steps)
         if t is not None:
           loss = loss + t
           loss_log[it - 1, b] = t.detach()
@@ -346,8 +346,8 @@ def finetune_b(fb, cams, cfg, scene_extent, keys, steps_fn, smooth=None, views_j
     if smooth is not None:   # the smoothness hook in the fine-tune: per view on its unpadded rows (anchored_3dgs.finetune's p)
       for b, j in enumerate(views_j):
         n, p = fb.N[b], fb.p
-        t = smooth.term({"means": fb.means_original[b, :n] + p["offset"][b, :n], "scales": p["scales"][b, :n],
-                         "quats": p["quats"][b, :n], "opacities": p["opacities"][b, :n]}, j, "finetune", it)
+        t = an.penalty_term(smooth, {"means": fb.means_original[b, :n] + p["offset"][b, :n], "scales": p["scales"][b, :n],
+                                     "quats": p["quats"][b, :n], "opacities": p["opacities"][b, :n]}, j, "finetune", it)
         if t is not None:
           loss = loss + t
           pen_log[it - 1, b] = t.detach()
@@ -548,11 +548,22 @@ def run_group(hs, cfg, bc, steps_fn, device, writer):
   import fit_anchored as fa
   for h in hs:
     h["setup"] = combined_setup(cfg)
-    h["smooth"] = None
-    if an.smooth_active(cfg):   # fit_anchored's: the per-view lams in the setup, a SmoothPenalty on the mesh's views
+    # the fit-time penalties, as fit_anchored builds them (in the setup only when on): a list for an.penalty_term
+    pens, ft_pens = [], []
+    if an.smooth_active(cfg):
       lams = an.smooth_lams(cfg, h["train"])
       h["setup"]["smooth"] = {**OmegaConf.to_container(cfg.smooth, resolve=True), "lams": lams}
-      h["smooth"] = an.SmoothPenalty(h["views"], lams, h["cfg"], device)
+      sp = an.SmoothPenalty(h["views"], lams, h["cfg"], device)
+      pens.append(sp)
+      if bool(cfg.smooth.finetune):
+        ft_pens.append(sp)
+    if an.scale_reg_active(cfg):
+      h["setup"]["scale_reg"] = OmegaConf.to_container(cfg.scale_reg, resolve=True)
+      sr = an.ScaleReg(h["views"], h["cfg"], device)
+      pens.append(sr)
+      if bool(cfg.scale_reg.finetune):
+        ft_pens.append(sr)
+    h["smooth"], h["ft_pens"] = pens or None, ft_pens or None
   for h in hs:
     _timed(h, "load", h["sec_load"])
     if h["sec_merge"]:
@@ -611,7 +622,7 @@ def finetune_mesh(h, cfg, bc, steps_fn, device, writer):
     del flats
     if h["regression"]:
       sh = heldout_psnr_b(fb, h["held_cams"])
-    sm = h["smooth"] if h["smooth"] is not None and bool(cfg.smooth.finetune) else None
+    sm = h["ft_pens"]
     photo = finetune_b(fb, h["cams"], mcfg, h["scene_extent"], [[int(cfg.seed), M, v] for v in vs], steps_fn, sm, js)
     if h["regression"]:
       ft = heldout_psnr_b(fb, h["held_cams"])
@@ -843,8 +854,6 @@ def main(cfg: DictConfig) -> None:
     raise SystemExit("set exactly one of mesh_index (one mesh) and mesh_indices (a list, or all)")
   if cfg.get("mesh_index") is not None and cfg.get("packed") is not None:
     raise SystemExit("packed needs mesh_indices")
-  if an.smooth_active(cfg) or an.scale_reg_active(cfg):   # the batched loop has no penalty hook: refuse instead of dropping it
-    raise SystemExit("fit_batched: the fit-time smooth / scale_reg penalties are not batched; use fit_anchored.py")
   fit_shard(cfg)
 
 

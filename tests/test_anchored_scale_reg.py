@@ -195,9 +195,11 @@ def test_fit_combined_shrinks_giants(tmp_path):
   assert ends["on"] < ends["off"]
 
 
-def test_fit_batched_refuses_penalties():
+def test_fit_batched_applies_penalties():
+  """fit_batched now applies the fit-time penalties (smooth / scale_reg) per mesh / view through an.penalty_term, instead of
+  refusing them; equality with fit_anchored.py end to end: tests/test_fit_batched.py::test_e2e_driver_equals_fit_anchored."""
+  import inspect
   import fit_batched
-  cfg = sr_cfg([{"kind": "hinge", "k": 2.0, "lam": 0.1}])
-  OmegaConf.update(cfg, "mesh_index", 0, force_add=True)
-  with pytest.raises(SystemExit, match="not batched"):
-    fit_batched.main.__wrapped__(cfg)
+  src = inspect.getsource(fit_batched)
+  assert "an.ScaleReg(" in src and "an.SmoothPenalty(" in src and src.count("an.penalty_term(") == 2
+  assert "not batched; use fit_anchored.py\")" not in src.split("def main")[1]

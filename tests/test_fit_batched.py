@@ -335,7 +335,7 @@ def _e2e_cfg(h5, out, **kw):
   return OmegaConf.merge(cfg, kw)
 
 
-@pytest.mark.parametrize("fast,smooth", [(False, 0.0), (True, 0.0), (False, 0.5), (True, 0.5)])
+@pytest.mark.parametrize("fast,smooth", [(False, 0.0), (True, 0.0), (False, 0.5), (True, 0.5), (False, "scale")])
 def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
   """fit_batched.fit_shard (2 meshes per combined batch, 2 views per fine-tune batch, merge in a worker process, pack) writes the
   grids fit_anchored.py writes (toy rasterizer, CPU: deterministic), the regression scores, DONE markers, then packs + cleans."""
@@ -346,7 +346,9 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
   h5 = tmp_path / "render.h5"
   _synthetic_h5(h5)
   ref_root, bat_root = tmp_path / "ref", tmp_path / "bat"
-  sm = {"smooth": {"lam": smooth, "ramp": 0.3}}   # the fit-time smoothness hook (off at lam 0)
+  # the fit-time penalty hooks: smooth (off at lam 0), or smooth + scale_reg together
+  sm = ({"smooth": {"lam": 0.5, "ramp": 0.3}, "scale_reg": {"terms": [{"kind": "quad", "k": 1.0, "lam": 0.1}], "ramp": 0.2}}
+        if smooth == "scale" else {"smooth": {"lam": smooth, "ramp": 0.3}})
   for M in range(3):
     c = _e2e_cfg(h5, ref_root, mesh_index=M, **sm)
     for k in ("mesh_indices", "packed", "batch"):
