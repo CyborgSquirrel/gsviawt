@@ -1,0 +1,22 @@
+# Config for fit_batched.py -- the batched driver of fit_anchored.py (same fit, same outputs; see its docstring). Every key of
+# fit_anchored.yaml is here (same names / defaults), plus the shard-mode keys of dataset-builder's fit_anchored.py and `batch`.
+defaults:
+  - fit_anchored
+  - _self_
+
+mesh_index: null        # one mesh, or
+mesh_indices: null      # a list of mesh indices, or all (every mesh with rows in the h5): fitted in groups, DONE ones skipped
+packed: null            # with mesh_indices: once every listed mesh is DONE, pack their grids into this file and delete the
+                        # per-view grid files + anchors.npz / combined.npz (as dataset-builder's fit_anchored.py shard mode)
+
+batch:
+  meshes: 4             # meshes trained together in the combined fit (one gsplat call, each its own subset + camera)
+  finetune: 16          # views of one mesh fine-tuned together
+  max_gaussians: 3.0e6  # fine-tune batches: B x Nmax padded Gaussians at most
+  fast_step: true       # smooth_fast's compiled photometric + fused AdamW (false: DSSIMLoss + foreach AdamW, the reference's)
+  compile: true         # torch.compile the fast photometric (false: eager)
+  procs: 1              # worker processes on this GPU, each a disjoint share of the meshes (mesh_indices[w::procs])
+  prefetch: true        # merge (cluster_slots) of the next group in a spawned worker process (false: inline)
+  combined_lr_schedule: null   # fewer-steps OPTION (not the default, not equivalent): {boost: k, shape: linear|cos|const}, every
+                               # combined-fit lr x a factor k -> 1 over combined.steps (set combined.steps lower with it);
+                               # recorded in combined.npz's fingerprint
