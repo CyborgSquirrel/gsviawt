@@ -352,8 +352,7 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
         if smooth == "scale" else {"smooth": {"lam": smooth, "ramp": 0.3}})
   for M in range(3):
     c = _e2e_cfg(h5, ref_root, mesh_index=M, **sm)
-    for k in ("mesh_indices", "packed", "batch"):
-      c.pop(k)
+    c.pop("batch")   # (mesh_indices / packed stay null: fit_anchored's single-mesh mode)
     fa.main.__wrapped__(c)
   cfg = _e2e_cfg(h5, bat_root, mesh_indices="all", packed=str(tmp_path / "grids.h5"),
                  batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True}, **sm)
