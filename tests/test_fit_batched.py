@@ -104,10 +104,18 @@ def _ref_combined(anchors, views, cfg, se, dev):
   return {k: v.detach() for k, v in params.items()}, photo
 
 
+def _q(a, b, x):
+  return float(torch.quantile((a - b).abs().flatten().double().cpu(), x))
+
+
 @pytest.mark.cuda
 @pytest.mark.parametrize("background", ["color", "black"])
 @pytest.mark.parametrize("fast", [False, True])
 def test_combined_batched_equals_per_mesh(background, fast):
+  """(a) batching is exact up to gsplat noise: 3 meshes in one batch == each alone through the same code (B = 1);
+  (b) the batched path vs the reference loop: within a loose absolute band. The reference (packed render, tiny scene) is nearly
+  deterministic (reruns differ by ~1e-7); the unpacked render / fast step reassociate floats, which grows to ~1e-3 (quaternions,
+  p99) over 40 steps (bla/fit_speed/throughput/band_check.py); the full-fit equivalence is judged on real meshes (val_fit.py)."""
   if not torch.cuda.is_available():
     pytest.skip("no CUDA")
   dev = torch.device("cuda")
@@ -115,15 +123,18 @@ def test_combined_batched_equals_per_mesh(background, fast):
   rng = np.random.default_rng(1)
   scenes = [_scene(rng, n, 6) for n in (300, 180, 420)]
   ses = [1.3, 2.2, 0.7]   # different scene_extents: the offset lr differs per mesh
+  st = fb.Steps(fast, compile_=False)
   jobs = [{"anchors": a, "cams": an.Cameras(v, dev)} for a, v in scenes]
-  res = fb.fit_combined_b(jobs, cfg, ses, fb.Steps(fast, compile_=False), dev, log_every=0)
-  for (a, v), se, (p, photo, _) in zip(scenes, ses, res):
+  res = fb.fit_combined_b(jobs, cfg, ses, st, dev, log_every=0)
+  for (a, v), se, j, (p, photo, _) in zip(scenes, ses, jobs, res):
+    p1, photo1, _ = fb.fit_combined_b([j], cfg, [se], st, dev, log_every=0)[0]
     ref, ref_photo = _ref_combined(a, v, cfg, se, dev)
     for k in an.PARAM_KEYS:
       assert p[k].shape == ref[k].shape
-      d = (p[k] - ref[k]).abs().max().item()
-      assert d < 2e-3, (k, d)
-    assert np.allclose(photo, ref_photo, rtol=2e-3, atol=1e-5)
+      assert _q(p[k], p1[k], 0.99) < 2e-3 and _q(p[k], p1[k], 1.0) < 1e-2, (k, "batched vs B=1")
+      assert _q(p[k], ref[k], 0.99) < 3e-3 and _q(p[k], ref[k], 1.0) < 2e-2, (k, "vs reference")
+    assert np.allclose(photo, ref_photo, rtol=5e-3, atol=1e-5)
+    assert np.allclose(photo, photo1, rtol=5e-3, atol=1e-5)
 
 
 def _ref_finetune(flat, views, cfg, se, key, dev):
