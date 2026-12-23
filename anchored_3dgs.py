@@ -518,13 +518,24 @@ def penalty_term(pens, p, j, stage, it, steps=None):
   return out
 
 
+def _fast(cfg):
+  """fast_step on and the background one the fast loop has (black | color); loss.background noise always runs the reference
+  loop (logged)."""
+  if not cfg.get("fast_step", False):
+    return False
+  if check_background(cfg) == "noise":
+    log.info("fast_step: loss.background noise is not in the fast loop -- the reference loop runs")
+    return False
+  return True
+
+
 def fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step=None, gen=None, smooth=None):
   """The combined fit, in place on `params` (per-anchor, requires_grad). anchors_t: {"pos": (A,3), "labels": [per-view slot ->
   anchor (N_v,)], "levels": [per-view (N_v,)]} on the device, views indexed like cams. Each step: subset view and camera drawn
   independently from the training views; gen: the noise-background generator (loss.background noise); smooth: a SmoothPenalty,
   a ScaleReg or a list of them (None: off, the plain fit; also in the fast loop). Returns (photometric, total) per-step losses
   (numpy)."""
-  if cfg.get("fast_step", False):   # the fast loop (anchored_fast.py): same result to float noise
+  if _fast(cfg):   # the fast loop (anchored_fast.py): same result to float noise
     import anchored_fast
     return anchored_fast.fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step, gen, smooth)
   background = check_background(cfg)
@@ -566,7 +577,7 @@ def finetune(flat, cams, cfg, scene_extent, rng, log_step=None, gen=None, smooth
   base); gen: the noise-background generator (loss.background noise); smooth + view: a SmoothPenalty and the subset's training-view
   index (None: off; also a ScaleReg or a list of penalties; also in the fast loop). Returns (photometric, total) per-step losses
   (numpy)."""
-  if cfg.get("fast_step", False):
+  if _fast(cfg):
     import anchored_fast
     return anchored_fast.finetune(flat, cams, cfg, scene_extent, rng, log_step, gen, smooth, view)
   background = check_background(cfg)
