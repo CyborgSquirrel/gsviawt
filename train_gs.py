@@ -710,6 +710,9 @@ class GSDataModule(pl.LightningDataModule):
     self.split = None    # the split as written to <output_dir>/split.json (write_split)
     self.validation = "lightning"
     self.lightning_runs = 0   # Lightning's own validations so far (kept in checkpoints: state_dict)
+    # eval_diffusion with real checkpoints only: placeholder x0 statistics (load_state_dict puts the checkpoint's in), no pass over
+    # the training grids
+    self.stats_from_checkpoint = False
 
   def setup(self, stage=None):
     if self.train_ds is not None:
@@ -857,7 +860,12 @@ class GSDataModule(pl.LightningDataModule):
         WTFeatureDataset(features_h5, train_pool, rows=stats_rows, **kwargs), grid_index, enc, dead_opacity=dead, fill=fill)
       # (moments_cache_dir: <grids dir>/.x0_moments for grid files -- for diffusion.grids_dir the same dir as always --, <the packed
       # file's dir>/.x0_moments/<its name>/ for a packed file's grids)
-      self.diffusion_stats = gs_diffusion.compute_stats(stats_ds, grid_index, gs_diffusion.moments_cache_dir)
+      if self.stats_from_checkpoint:
+        c = gs_diffusion.CHANNELS
+        self.diffusion_stats = (torch.zeros(c), torch.ones(c), torch.full((c,), -1.0), torch.ones(c))
+        log.info("x0 statistics: placeholders (stats_from_checkpoint: the checkpoint's are loaded)")
+      else:
+        self.diffusion_stats = gs_diffusion.compute_stats(stats_ds, grid_index, gs_diffusion.moments_cache_dir)
       self.split = write_split(os.path.join(cfg.output_dir, "split.json"), cfg, catalog, train_meshes, val_meshes, train_views,
                                val_views, self.shards, {"train": len(self.train_ds), **{n: len(v) for n, v in self.val_datasets.items()}})
     log.info(

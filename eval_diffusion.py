@@ -27,7 +27,9 @@ colour_schedule / colour_schedules (diffusion.colour_noise separate runs): the s
 or several, each to <out>/cs_<name>/ (steps<N>/ below it as above).
 Writes <out>/views.csv (one row per checkpoint, weights, set, volume, method, target view), <out>/volumes.csv (the same averaged
 over the volume's target views) and <out>/summary.json (mean and standard error over volumes per checkpoint, weights, set, method;
-volumes, not views, are the unit). mean<K> has no depth (an average of renders has no single depth).
+volumes, not views, are the unit; + n_meshes and <metric>_se_mesh, the SE with the volumes clustered by mesh -- the honest one when
+a set has several volumes per mesh; its "notes" say so). KID with max_volumes: max_volumes is a subset of the MESHES (one volume per
+mesh first), e.g. 100 of ~400 for the s1345 val_views_* sets -- printed, recorded in kid_features.npz's meta; report it. mean<K> has no depth (an average of renders has no single depth).
 extra_sets: more eval sets from other render files (extra_dataset: e.g. unseen meshes), the x0 normalization still the run's.
 A data.shards run (train_gs.py: several render files as one corpus) is rebuilt as it trained (its corpus file goes to <out>); the
 run's data.extra_val_sets (training-time validation sets) are dropped here: give them as extra_sets.
@@ -74,6 +76,7 @@ from omegaconf import OmegaConf, open_dict
 
 import gs_dataset
 import gs_diffusion as gd
+import gs_fill
 import kid_features
 import train_gs
 from module import DSSIMLoss
@@ -301,8 +304,23 @@ class TrajectoryRecorder:
     np.savez(path, **out)
 
 
+def check_checkpoint_config(ckpt, run, path):
+  """The checkpoint's x0 encoding / dead slots / fill against the run config the eval builds its datasets, input masks and decode
+  from (train_gs.GSLightningModule.on_load_checkpoint's three checks, which load_state_dict skips): a run_config of another run or
+  code copy would otherwise score plausible but wrong numbers. Keys a checkpoint predates mean their defaults, as there."""
+  checks = (("diffusion.scale_encoding", gd.normalize_encoding(ckpt.get("x0_encoding")), train_gs.x0_encoding(run)),
+            ("diffusion.dead_slots", gd.normalize_dead_slots(ckpt.get("x0_dead_slots")), train_gs.dead_slots(run)),
+            ("diffusion.fill", gs_fill.normalize_fill(ckpt.get("x0_fill")), train_gs.x0_fill(run)))
+  for key, saved, now in checks:
+    if saved != now:
+      raise SystemExit(f"{path}: the checkpoint was trained with {key}={saved}, the run config {run.get('output_dirname', '')!s} "
+                       f"has {now}: the eval would use the wrong encoding / masks (wrong run_config or code copy?)")
+
+
 def load_checkpoint(module, path):
   ckpt = torch.load(path, map_location="cpu", weights_only=False)
+  if getattr(module, "cfg", None) is not None:   # (the GSLightningModule's cfg is the run config the eval built everything from)
+    check_checkpoint_config(ckpt, module.cfg, path)
   train_gs.check_corrector_state(module.model, ckpt["state_dict"], path)   # (a clear message before the generic mismatch below)
   train_gs.check_opacity_in_state(module.model, ckpt["state_dict"], path)
   missing, unexpected = module.load_state_dict(ckpt["state_dict"], strict=False)
@@ -312,6 +330,17 @@ def load_checkpoint(module, path):
   if has_ema:
     module.ema.load_state_dict(ckpt["ema"])
   return has_ema
+
+
+def check_eval_args(cfg):
+  """Refusals before any work: hidden_shift alpha <= 0 (0/0 schedules; the sampler raises too, after the setup), and kid with more
+  than one (checkpoint, weights) -- kid_features.npz holds one, kid_compare.py would refuse it after the GPU time."""
+  if cfg.get("hidden_shift") is not None and not float(cfg.hidden_shift) > 0:
+    raise SystemExit(f"hidden_shift (alpha) must be > 0, got {cfg.hidden_shift!r}")
+  kid = cfg.get("kid")
+  if kid is not None and bool(kid.get("enabled", False)) and (len(cfg.checkpoints) > 1 or len(cfg.weights) > 1):
+    raise SystemExit("kid.enabled: one checkpoint and one weights entry per eval (kid_features.npz holds one (checkpoint, weights); "
+                     f"kid_compare.py refuses more), got checkpoints={list(cfg.checkpoints)} weights={list(cfg.weights)}")
 
 
 def load_run_config(cfg):
@@ -339,10 +368,12 @@ def load_run_config(cfg):
   return run
 
 
-def eval_datamodule(run):
+def eval_datamodule(run, stats=True):
   """The run's datasets (train_gs.GSDataModule, as it trained; data.shards: its corpus), with this script's own target-view
-  seeding."""
+  seeding. stats False (every checkpoint a real one: load_checkpoint overwrites the x0 statistics buffers, and refuses a state
+  dict without them): placeholder statistics instead of the pass over the training grids (minutes to hours on a cold cache)."""
   dm = train_gs.GSDataModule(run)
+  dm.stats_from_checkpoint = not stats
   dm.setup()
   for ds in dm.val_datasets.values():   # the target views come from this script's own per-volume seed (random.seed below), as in
     ds.seed_targets = False              # every eval so far -- not the validations' seeding, so evals stay paired across code versions
@@ -365,7 +396,8 @@ def eval_datasets(cfg, run, dm):
 def main(cfg):
   device = torch.device("cuda")
   run = load_run_config(cfg)
-  dm = eval_datamodule(run)
+  check_eval_args(cfg)
+  dm = eval_datamodule(run, stats=any(str(c) == "init" for c in cfg.checkpoints))
   module = train_gs.GSLightningModule(run, dm.diffusion_stats).to(device).eval()
   model = module.model
   dssim = DSSIMLoss(reduction="none").to(device)
@@ -402,6 +434,7 @@ def main(cfg):
     if not set(cfg.get("skip_methods") or []) | set_skip.get(name, set()) <= {"fit", "onestep"}:
       raise SystemExit("skip_methods: fit and / or onestep only")
   noise_seed = sample_noise_seed(cfg)
+  kid_meshes = {}   # (kid: every set's meshes; max_volumes then scores a subset of them -- printed, and in the kid meta)
   if kid_on:   # the KID's volumes: one per mesh with fixed target views (kid_selection), features of the sample and the GT
     for name in sets:
       inner = getattr(datasets[name], "inner", datasets[name])
@@ -411,11 +444,16 @@ def main(cfg):
       if counts != [int(kid.views_per_mesh)]:
         print(f"WARNING kid {name}: not {int(kid.views_per_mesh)} target views for every mesh (the set's pool is smaller)", flush=True)
       datasets[name] = fixed_targets_dataset(datasets[name], sel)
+      kid_meshes[name] = len(sel)
     noise_seed = sample_noise_seed(cfg, kid)
     gt_cache = kid_features.GTCache(kid.get("gt_cache"))
     kid_model = kid_features.load_dinov2(kid.get("dinov2_repo"), device)
   kid_rows = {s: [] for s in outs}
   chosen = scored_volumes(cfg, sets, datasets)
+  for name, n in kid_meshes.items():
+    if len(chosen.get(name, ())) < n:
+      print(f"NOTE kid {name}: {len(chosen.get(name, ()))} of its {n} meshes scored (max_volumes {cfg.max_volumes}: a fixed subset, "
+            f"paired across runs with the same split; report it as '{len(chosen.get(name, ()))}-of-{n}-mesh subset')", flush=True)
   save_g = bool(cfg.get("save_gaussians", False))
   save_traj = bool(cfg.get("save_trajectory", False))
   if save_traj and (cfg.get("layer_stages") or model.colour_separate):
@@ -499,10 +537,10 @@ def main(cfg):
               src = str(cfg.get("inject_source", "gt"))   # the model's own one-step prediction
               if src not in ("gt", "onestep"):
                 raise ValueError(f"inject_source must be gt or onestep, got {src!r}")
-              inject = (model.normalize(batch["x0_raw"].to(device).float()) if src == "gt" else "onestep", list(cfg.inject_fields))
+              inject = (model.targets(batch["x0_raw"].to(device).float(), hit) if src == "gt" else "onestep", list(cfg.inject_fields))
             lock = None
             if cfg.get("lock_layers"):   # oracle: those depth layers held at the ground truth, only the others denoised
-              lock = (model.normalize(batch["x0_raw"].to(device).float()), [int(v) for v in cfg.lock_layers])
+              lock = (model.targets(batch["x0_raw"].to(device).float(), hit), [int(v) for v in cfg.lock_layers])
             for out_key in outs:
               cs_name, steps = out_key
               if cfg.get("layer_stages"):   # the depth-layer groups denoised one after the other, `steps` steps each
@@ -585,7 +623,9 @@ def main(cfg):
         w.writerows(traj_rows[out_key])
     if kid_on:
       write_kid(out_dir, kid_rows[out_key], {"feature": kid_features.FEATURE_TAG, "steps": out_key[1], "colour_schedule": out_key[0],
-                                             "noise_seed": noise_seed, "kid": OmegaConf.to_container(kid)})
+                                             "noise_seed": noise_seed, "kid": OmegaConf.to_container(kid),
+                                             "meshes_scored": {st: len(ix) for st, ix in chosen.items()},
+                                             "meshes_in_set": kid_meshes, "max_volumes": cfg.max_volumes})
 
 
 def corrector_k(cfg, model):
@@ -615,6 +655,29 @@ def write_kid(out_dir, rows, meta):
   print(f"wrote {path} ({len(rows)} images)", flush=True)
 
 
+SUMMARY_NOTES = (
+  "<metric>_se: std / sqrt(n_volumes), volumes as independent units. Views of one mesh are correlated, so it is optimistic when a "
+  "set has several volumes per mesh; <metric>_se_mesh (n_meshes): the mesh-clustered SE (each mesh's volumes averaged first, the "
+  "SE over meshes), the one to compare across runs. Neither biases a mean or a paired difference. "
+  "max_volumes subsets: a fixed subset (seed, set name), paired across runs with the same split; with kid.enabled the sets are one "
+  "volume per mesh first, so max_volumes is a subset of the MESHES (e.g. 100 of ~400 for the s1345 val_views_* sets): state it.")
+
+
+def mesh_clustered_se(rs):
+  """{n_meshes, <metric>_se_mesh}: the SE of each metric's mean with the volumes clustered by mesh -- the per-mesh means of the
+  finite values, their std / sqrt(meshes) (None with < 2 meshes). The plain <metric>_se treats volumes as independent."""
+  meshes = sorted({int(r["mesh"]) for r in rs})
+  out = {"n_meshes": len(meshes)}
+  for k in METRICS:
+    per = {}
+    for r in rs:
+      if np.isfinite(float(r[k])):
+        per.setdefault(int(r["mesh"]), []).append(float(r[k]))
+    v = np.array([np.mean(x) for x in per.values()], dtype=float)
+    out[f"{k}_se_mesh"] = float(v.std(ddof=1) / math.sqrt(len(v))) if len(v) > 1 else None
+  return out
+
+
 def write_outputs(cfg, out_dir, rows, view_rows):
   """<out_dir>/volumes.csv, views.csv and summary.json (mean and SE over volumes per checkpoint, weights, set, method)."""
   os.makedirs(out_dir, exist_ok=True)
@@ -634,9 +697,10 @@ def write_outputs(cfg, out_dir, rows, view_rows):
       v = v[np.isfinite(v)]
       entry[k] = float(v.mean()) if len(v) else None
       entry[f"{k}_se"] = float(v.std(ddof=1) / math.sqrt(len(v))) if len(v) > 1 else None
+    entry.update(mesh_clustered_se(rs))   # (additive: the columns above are unchanged)
     out.append(entry)
   with open(os.path.join(out_dir, "summary.json"), "w") as f:
-    json.dump({"config": OmegaConf.to_container(cfg), "results": out}, f, indent=1)
+    json.dump({"config": OmegaConf.to_container(cfg), "results": out, "notes": SUMMARY_NOTES}, f, indent=1)
   print(f"wrote {out_dir}", flush=True)
 
 
