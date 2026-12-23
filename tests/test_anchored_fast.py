@@ -147,12 +147,21 @@ def test_finetune_equals_reference(toy, background):
   assert torch.equal(ff["means_original"], fr["means_original"])
 
 
-def test_noise_background_refused():
+def test_noise_background_runs_the_reference(toy):
+  """loss.background noise with fast_step: the reference loop runs (same result, bit for bit, as fast_step=false)"""
   cams, anchors, anchors_t = scene()
-  with pytest.raises(ValueError, match="fast_step"):
-    an.fit_combined(init(anchors), anchors_t, cams, config("noise", fast_step=True), 2.0, np.random.default_rng(0),
+  outs = []
+  for fast in (False, True):
+    p = init(anchors)
+    photo, _ = an.fit_combined(p, anchors_t, cams, config("noise", fast_step=fast), 2.0, np.random.default_rng(0),
+                               gen=an.noise_generator("cpu", 0))
+    outs.append((photo, p))
+  assert np.array_equal(outs[0][0], outs[1][0])
+  for k in an.PARAM_KEYS:
+    assert torch.equal(outs[0][1][k], outs[1][1][k])
+  with pytest.raises(ValueError, match="fast_step"):   # the fast loop itself refuses it
+    af.fit_combined(init(anchors), anchors_t, cams, config("noise", fast_step=True), 2.0, np.random.default_rng(0),
                     gen=an.noise_generator("cpu", 0))
-
 
 def test_smooth_hook_equals_reference(toy, tmp_path):
   """the fit-time smoothness hook (anchored_3dgs.SmoothPenalty) in the fast loop == in the reference loop (combined + fine-tune)"""
