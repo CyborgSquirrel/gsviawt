@@ -161,8 +161,10 @@ def fill_args(cfg):
 
 def fill_on_device(dm):
   """diffusion.fill: the loaders Lightning trains / validates with (GSDataModule's) leave the fill to the device
-  (GSLightningModule.on_after_batch_transfer: the loader can't push-pull ~15 grids/s); the datasets read directly (previews,
-  eval_diffusion) fill themselves."""
+  (GSLightningModule.on_after_batch_transfer: the loader can't push-pull ~15 grids/s). It sets fill_in_loader False on the
+  datamodule's own train / val dataset objects, so the previews, which read those same objects directly (_preview_datasets),
+  get UNFILLED x0_raw (with "fill_pending") once a loader was made -- harmless as long as they only sample from (image, hit) and
+  never render x0_raw (the diffusion previews do not); eval_diffusion's datasets fill themselves (no loader is made)."""
   for ds in [getattr(dm, "train_ds", None), *(getattr(dm, "val_datasets", None) or {}).values()]:
     if isinstance(ds, gs_diffusion.GridTargetDataset):
       ds.fill_in_loader = False
@@ -1069,6 +1071,9 @@ class GSLightningModule(pl.LightningModule):
     restore_rng(self.cfg, checkpoint)
 
   def on_fit_start(self):
+    if point_drop_cfg(self.cfg)["mode"] == "on" and int(self.trainer.accumulate_grad_batches) > 1:
+      # (its generator is a function of (seed, global_step): every micro-batch of a step would draw the same field)
+      raise ValueError("diffusion.point_drop with trainer.accumulate_grad_batches > 1: not supported (refused)")
     if self.spike_skip is not None and self.spike_skip.factor is not None and self.trainer.world_size > 1:
       raise ValueError(
         "diffusion.spike_skip skips a step by returning None from training_step, which Lightning does not support with "

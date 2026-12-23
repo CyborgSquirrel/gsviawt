@@ -22,6 +22,7 @@ of 64 for the heads).
 
 import contextlib
 import glob
+import json
 import logging
 import math
 import os
@@ -625,6 +626,10 @@ class GridTargetDataset(Dataset):
       raise ValueError("diffusion.point_drop with diffusion.augment.slot_shuffle: refused (the shuffle reads the full point cloud)")
     if self.augment and self.encoding["rot_form"] == "bk":
       raise ValueError("rot_form bk with diffusion.augment.slot_shuffle: the shuffled blocks would get new seams (refused)")
+    if (self.point_drop["mode"] == "on" and self.point_drop["rule"] == "repeel" and self.encoding["rot_form"] == "bk"):
+      # (repeel moves a column's deeper Gaussians up a layer: their picks were chosen against their old layer's neighbours)
+      raise ValueError("rot_form bk with diffusion.point_drop.rule=repeel: the moved Gaussians would get new seams (refused; "
+                       "rule=truncate moves nothing)")
     self.volumes = inner.volumes   # the preview code reads the volumes' mesh/view columns
     missing = sorted(set(int(v) for v in inner.volumes.df["view_idx"].to_list()) - set(grid_index))
     if missing:
@@ -653,6 +658,10 @@ class GridTargetDataset(Dataset):
     # half precision in transit (dense (14, 6, 504, 504) is 85 MB in float32): the log-scales (|x| < 17), logits, colours and offsets
     # lose < 2% of the channel's std; the model upcasts it
     rng = np.random.default_rng(int(item["source_view"])) if self.seeded else None
+    if rng is None and "random" in (self.encoding["scale_order"], self.encoding["rot_form"]):
+      # scale_order / rot_form random in training: a fresh stream per call from torch's RNG (seeded per dataloader worker from the
+      # run's seed, as augment's), so train_seed makes such a run reproducible (no draw at all for the other encodings)
+      rng = np.random.default_rng(int(torch.randint(2 ** 62, ())))
     pick = grid_picks(grid, self.grid_index[item["source_view"]], self.encoding)
     if sparse:
       if self.augment:
@@ -821,6 +830,40 @@ def _moments_entry(grid, cache_dir):
   return os.path.join(cache_dir, name), stamp
 
 
+def moments_side_files(dataset, grid):
+  """The files besides the grid itself that a grid's x0 moments depend on (their (size, mtime) are in the cache entry's "side"
+  stamp, _side_stamp): rot_form bk's picks file (gs_rotfix.picks_path) and diffusion.fill free=importance's importance file of the
+  grid (in fill.masks). Only for grids of packed files (the only ones either works with)."""
+  if not isinstance(grid, grid_io.GridRef):
+    return []
+  out = []
+  if normalize_encoding(getattr(dataset, "encoding", None))["rot_form"] == "bk":
+    out.append(gs_rotfix.picks_path(grid.path))
+  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  if fill["mode"] == "on" and fill["free"] == "importance":
+    out.append(gs_fill.importance_file(fill["masks"], grid.path))
+  return out
+
+
+def _side_stamp(files):
+  """The "side" stamp of a moments cache entry: JSON [[abspath, size, mtime_ns], ...] of moments_side_files ("" when none)."""
+  if not files:
+    return ""
+  return json.dumps([[os.path.abspath(f), int(os.stat(f).st_size), int(os.stat(f).st_mtime_ns)] for f in files])
+
+
+def _side_ok(z, side, files, cache):
+  """Whether a cache entry (its npz z, at path cache) is current for the side files: its "side" stamp equals `side`; an entry
+  written without one (by code from before the side stamp, which only stamps the grid) counts as current when every side file is
+  older than the entry (the entry was computed after the file's last change)."""
+  if not side:
+    return True
+  if "side" in z.files:
+    return str(z["side"]) == side
+  written = os.stat(cache).st_mtime_ns
+  return all(os.stat(f).st_mtime_ns < written for f in files)
+
+
 def _moments_of(x0, hit):
   """(sum, sum of squares, count, min, max) of x0 (CHANNELS, L, H, W) over hit (L, H, W) bool tensor, float64."""
   x = torch.as_tensor(x0)[:, hit].double()   # (CHANNELS, valid slots), full precision
@@ -830,14 +873,16 @@ def _moments_of(x0, hit):
   return (np.zeros(CHANNELS), np.zeros(CHANNELS), 0, np.full(CHANNELS, np.inf), np.full(CHANNELS, -np.inf))
 
 
-def _save_moments(cache, stamp, moments):
+def _save_moments(cache, stamp, moments, side=""):
+  """side: _side_stamp (stored next to the grid's stamp, which stays as it was: older code copies keep reading the entry)."""
   if cache:
     try:
       os.makedirs(os.path.dirname(cache), exist_ok=True)
       # atomic: written to a temporary name of this process, then renamed over the cache (runs started together on a fresh grids
       # dir compute the same files at the same time; a reader never sees a partial one)
       tmp = f"{cache}.{os.getpid()}.tmp.npz"
-      np.savez(tmp, stamp=stamp, s=moments[0], s2=moments[1], n=moments[2], lo=moments[3], hi=moments[4])
+      np.savez(tmp, stamp=stamp, s=moments[0], s2=moments[1], n=moments[2], lo=moments[3], hi=moments[4],
+               **({"side": np.array(side)} if side else {}))
       os.replace(tmp, cache)
     except OSError:
       pass   # a read-only grids dir: just recompute next time
@@ -858,7 +903,7 @@ def finish_moments(p, device):
                        mix_alpha=p.get("mix_alpha", 0.5), freed_opacity=p.get("freed_opacity", "off"),
                        off=p.get("off", gs_fill.OFF_LOGIT)).cpu()
   moments = _moments_of(x0, hit)
-  _save_moments(p["cache"], p["stamp"], moments)
+  _save_moments(p["cache"], p["stamp"], moments, p.get("side", ""))
   return moments
 
 
@@ -873,10 +918,12 @@ def _grid_moments(dataset, i, path, cache_dir, defer=False):
   if cache_dir and stats_tag(dataset):   # (the encoding's tag, + the dead slots' when they are left out)
     cache_dir = os.path.join(cache_dir, stats_tag(dataset))
   cache, stamp = _moments_entry(path, cache_dir)
+  side_files = moments_side_files(dataset, path) if cache else []   # (rot_form bk's picks, fill importance's masks)
+  side = _side_stamp(side_files)
   if cache and os.path.exists(cache):
     try:   # (a file another run is replacing right now is complete either way: the writer below is atomic; an unreadable one is
       with np.load(cache) as z:   #  recomputed)
-        if (z["stamp"] == stamp).all():
+        if z["stamp"].shape == stamp.shape and (z["stamp"] == stamp).all() and _side_ok(z, side, side_files, cache):
           return z["s"], z["s2"], int(z["n"]), z["lo"], z["hi"]
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
       pass
@@ -894,14 +941,14 @@ def _grid_moments(dataset, i, path, cache_dir, defer=False):
     return {"rows": rows, "idx": grid.idx, "shape": grid.valid.shape, "free_rows": gs_fill.free_rows(grid, fill, path),
             "method": fill["method"], "mix_alpha": fill["mix_alpha"], "freed_opacity": fill["freed_opacity"],
             "align": gs_fill.quat_align(dataset.encoding), "off": gs_fill.off_value(dataset.encoding), "cache": cache,
-            "stamp": stamp}
+            "stamp": stamp, "side": side}
   x0 = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])),
                    rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
   if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill: the freed hit slots' values (nohit alone: no hit slot changes)
     x0 = gs_fill.apply_fill(x0, grid, hit.numpy(), {**fill, "nohit": False}, path, align=gs_fill.quat_align(dataset.encoding),
                             off=gs_fill.off_value(dataset.encoding))
   moments = _moments_of(torch.from_numpy(x0), hit)
-  _save_moments(cache, stamp, moments)
+  _save_moments(cache, stamp, moments, side)
   return moments
 
 
@@ -1026,6 +1073,18 @@ def token_keep(hit, patch_size, token_drop):
   if token_drop == "empty_except_layer0":
     keep[:, 0] = True
   return keep
+
+
+_DENSE_PACKS = {}
+
+
+def dense_pack(b, l, p, device):
+  """The PackIndex of every token of a (b, l, p) grid (cached per shape and device: it is read-only, and building it costs a
+  nonzero and two host syncs)."""
+  key = (int(b), int(l), int(p), str(torch.device(device)))
+  if key not in _DENSE_PACKS:
+    _DENSE_PACKS[key] = PackIndex(torch.ones(b, l, p, dtype=torch.bool, device=device))
+  return _DENSE_PACKS[key]
 
 
 class PackIndex:
@@ -1827,7 +1886,7 @@ class SplitBranchHead(nn.Module):
     else:
       feats = feats * self.img_token_scale
     if pack is None or pack.T == 0:   # every token (nothing kept: the dense graph, a loss of 0 with zero gradients)
-      pack = PackIndex(torch.ones(b, l, p, dtype=torch.bool, device=feats.device))
+      pack = dense_pack(b, l, p, feats.device)
     # each branch's own channels' patch values: (K, B, L, P, 4 py px) -> the kept rows (K, T, 4 patch^2)
     if self.padded:   # (opacity_in not every branch: a zero channel for the 3-channel branches' 4th slot)
       x_net = torch.cat([x_net, x_net.new_zeros(x_net[:, :, :1].shape)], dim=2)
@@ -2023,7 +2082,9 @@ class GSDiffusionModel(nn.Module):
       (j for j, c in enumerate(self.split_index) if c == _O), names))
     # split_branches.opacity_loss_weight != 1: the split x0 loss's per-channel weights (C_br,) and their sum (the divisor); None: 1
     w = split["opacity_loss_weight"]
-    self.split_loss_w = None if w == 1.0 else torch.tensor([w if c == _O else 1.0 for c in self.split_index])
+    # (a non-persistent buffer: on the model's device, no copy per loss call; not in the state dict, so checkpoints are unchanged)
+    self.register_buffer("split_loss_w", None if w == 1.0 else torch.tensor([w if c == _O else 1.0 for c in self.split_index]),
+                         persistent=False)
     if self.split_branches:
       bad = {k: v for k, v in (("attention", str(d.get("attention", "frame_ray_global"))), ("film", str(d.get("film", "frame"))),
                                ("readout", str(d.get("readout", "linear"))), ("mask_attn.mode", self.mask_attn),
@@ -2349,14 +2410,15 @@ class GSDiffusionModel(nn.Module):
     if self.fast_parts:   # speedups.fast_loss_parts: the same loss (to rounding; its gradients bit for bit) and parts from sums
       return self._training_loss_fast(feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss)
     valid = a_loss.sum().clamp_min(1)
+    pack = self.pack(hit)   # (built once: the denoiser's and the corrector's calls use the same tokens)
     if self.split_branches:   # every branch on its own channels (each opacity on its own): the mean over the 16 predicted channels
       idx = self.split_index                                                          # (16 | opacity_in of one branch: 14)
-      x0_hat, x0_br = self.head(feats, x_net, t_head, self.pack(hit), uncond=uncond, branches=True)
+      x0_hat, x0_br = self.head(feats, x_net, t_head, pack, uncond=uncond, branches=True)
       err_br = (x0_br.float() - x0[:, :, list(idx)]).square()                         # (B, L, 16, H, W)
       loss = self._split_loss(err_br * a_loss, valid)
       err = (x0_hat.float() - x0).square()                                            # the merged prediction's: the parts below
     else:
-      x0_hat = self._head(feats, x_net, t_head, self.pack(hit), uncond, hit=hit)
+      x0_hat = self._head(feats, x_net, t_head, pack, uncond, hit=hit)
       err = (x0_hat.float() - x0).square()                                            # (B, L, C, H, W)
       loss = (err * a_loss).sum() / (valid * CHANNELS)
     with torch.no_grad():
@@ -2377,7 +2439,7 @@ class GSDiffusionModel(nn.Module):
     extra = ()
     if corrector:
       if self.split_branches:   # C's loss of D's form: every branch on its own channels, the mean over the 16 predicted channels
-        x0_c, x0_c_br = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit, branches=True)
+        x0_c, x0_c_br = self._correct(feats, x0_hat, eps, a, t_head, pack, uncond, hit=hit, branches=True)
         cidx = self.split_index
         err_c_br = (x0_c_br.float() - x0[:, :, list(cidx)]).square()
         err_c = (x0_c.float() - x0).square()
@@ -2385,7 +2447,7 @@ class GSDiffusionModel(nn.Module):
         with torch.no_grad():
           self._split_parts(err_c, err_c_br, a_loss, valid, corr["parts"], corr["counts"], self.split_opacity_parts)
       else:
-        x0_c = self._correct(feats, x0_hat, eps, a, t_head, self.pack(hit), uncond, hit=hit)
+        x0_c = self._correct(feats, x0_hat, eps, a, t_head, pack, uncond, hit=hit)
         err_c = (x0_c.float() - x0).square()
         corr = {"loss": (err_c * a_loss).sum() / (valid * CHANNELS), "parts": {}, "counts": {}, "x0_hat": x0_c}
       with torch.no_grad():
@@ -2628,6 +2690,8 @@ class GSDiffusionModel(nn.Module):
       visible_steps = int(visible_steps)
     if hidden_shift is not None and (colour_schedule is not None or self.colour_separate):
       raise ValueError("hidden_shift: not with colour_schedule / a colour_noise separate model")
+    if hidden_shift is not None and not float(hidden_shift) > 0:   # (alpha 0: 0/0 = NaN schedules; < 0: meaningless)
+      raise ValueError(f"hidden_shift (alpha) must be > 0, got {hidden_shift!r}")
     if colour_schedule is not None and not self.colour_separate:
       raise ValueError("colour_schedule: only for a diffusion.colour_noise.mode=separate model")
     if self.colour_separate:
@@ -2678,8 +2742,8 @@ class GSDiffusionModel(nn.Module):
       t = ts_l[i, 0]   # layer 0's t (the guidance interval's)
       t_l = ts_l[i][None].expand(b, l) if lock is None else torch.where(free[None], ts_l[i][None], torch.zeros_like(t)).expand(b, l)
       t5 = ts_l[i][None, :, None, None, None]   # per layer, for the state updates
-      if inject is not None and inj_x0 is not None:
-        x = torch.where(on, (1 - t5) * inj_x0 + t5 * eps, x)
+      if inject is not None and inj_x0 is not None:   # (not into locked layers: they stay the clean lock x0 the model is told t = 0 for)
+        x = torch.where(on & free[None, :, None, None, None], (1 - t5) * inj_x0 + t5 * eps, x)
       x_net = self._net_input(a * x + (1 - a) * eps, a)
       lo, hi = guidance["interval"]
       if guidance["scale"] != 1.0 and lo <= float(t) <= hi:
@@ -2750,8 +2814,8 @@ class GSDiffusionModel(nn.Module):
       if lock is not None:
         t_l = torch.where(free[None, :, None], t_l, torch.zeros_like(t_l))
       t_ch = torch.where(colour, tc, tg)
-      if inject is not None and inj_x0 is not None:
-        x = torch.where(on, (1 - t_ch) * inj_x0 + t_ch * eps, x)
+      if inject is not None and inj_x0 is not None:   # (not into locked layers, as in sample)
+        x = torch.where(on & free[None, :, None, None, None], (1 - t_ch) * inj_x0 + t_ch * eps, x)
       x_net = self._net_input(a * x + (1 - a) * eps, a)
       lo, hi = guidance["interval"]
       if guidance["scale"] != 1.0 and lo <= float(tg) <= hi:

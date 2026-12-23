@@ -229,6 +229,7 @@ def test_opacity_loss_weight_restores_the_default_share(fast):
   m1 = build(COL)
   m1.fast_parts = fast
   assert m1.split_loss_w is None and m.split_loss_w.tolist() == [1.0] * 6 + [3.0] + [1.0] * 7
+  assert "split_loss_w" not in m.state_dict() and "split_loss_w" in dict(m.named_buffers())   # (non-persistent: checkpoints as before)
   loss, parts, _, x0_hat, _ = m.training_loss(feats, hit, x0_raw, seeds=[4, 5, 6], return_pred=True)
   l1, p1, _, x1, _ = m1.training_loss(feats, hit, x0_raw, seeds=[4, 5, 6], return_pred=True)
   assert torch.equal(x0_hat, x1)
