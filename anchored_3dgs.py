@@ -113,6 +113,7 @@ def load_view(f, row):
     "row": int(row), "points": pts, "u": u, "v": v, "layer": layer, "foot": foot, "color": color, "spacing": spacing,
     "gt": np.ascontiguousarray(rgb * alpha), "alpha": np.ascontiguousarray(alpha), "viewmat": np.linalg.inv(pose @ OPENGL_TO_OPENCV).astype(np.float32),
     "K": np.asarray(f["image_intrinsics"][row]).astype(np.float32), "pose": pose, "valid": depth > 0,
+    "Kd": Kd.astype(np.float64),
   }
 
 
@@ -350,12 +351,91 @@ def make_adam(params, lrs, offset_wd):
 # optimization
 # ---------------------------------------------------------------------------
 
-def fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step=None, gen=None):
+class SmoothPenalty:
+  """Optional smoothness penalty during the fit (config block `smooth`, off by default; bla/smooth_fullfit): smooth_finetune.py's
+  pair (a) penalty -- lam_v * sum_g w_g mean_{pairs, channels} Huber_delta(Delta_g / s_g) over view v's same-surface 4-neighbour
+  slot pairs (opacity logit with culled pairs dropped every step, camera log-covariance, offset / footprint) -- applied to the
+  Gaussians a step renders:
+    - combined fit: the drawn subset view sv's Gaussians on sv's own slot lattice and camera frame, with lam_sv (so the penalty
+      reaches an anchor on the same steps as its photometric gradient); the offset term is the mean minus sv's OWN depth-peel
+      point (not the merged anchor), as in the grid sv gets; the strength ramps linearly 0 -> 1 over the first `ramp` x steps
+    - per-view fine-tune (smooth.finetune): the view's flattened grid, its lam_v, no ramp.
+  The fitter has a fixed topology (no densification, pruning or opacity reset), so the pairs never change; a Gaussian only
+  'dies' through gsplat's 1/255 render cull, and its opacity pairs are then dropped (re-decided every step, detached).
+  views: load_view dicts in training-view order; lams: lam per training view (index like views / cams)."""
+
+  def __init__(self, views, lams, cfg, device, log_every=100):
+    import smooth_finetune as sf
+    self.sf = sf
+    sc = cfg.smooth
+    self.lams = [float(x) for x in lams]
+    self.ramp = float(sc.ramp)
+    self.delta, self.cull = float(sc.delta), float(sc.cull)
+    self.weights = {g: float(w) for g, w in sc.weights.items()}
+    if set(self.weights) - set(sf.GROUPS):
+      raise SystemExit(f"smooth.weights: unknown groups {sorted(set(self.weights) - set(sf.GROUPS))} (known {sf.GROUPS})")
+    self.s = {g: torch.tensor(list(sc.std[g]), device=device, dtype=torch.float32) for g in sf.GROUPS}
+    self.geos = [self.view_geo(w, float(sc.k_surf), device) for w in views]
+    self.log_every = int(log_every)
+    self.log = []   # (stage, step, view, lam_eff, penalty, {group: part}) every log_every steps (synced there only)
+
+  def view_geo(self, w, k_surf, device):
+    """smooth_finetune.Geo of one view's slots in load_view order (idx = layer, v, u; camera = the OpenCV viewmat)."""
+    vm = w["viewmat"].astype(np.float64)
+    R, t = vm[:3, :3], vm[:3, 3]
+    xyz_cam = w["points"].astype(np.float64) @ R.T + t
+    valid = w["valid"]
+    return self.sf.Geo((w["layer"], w["v"], w["u"]), (valid.shape[2], valid.shape[0], valid.shape[1]), xyz_cam,
+                       float(w["Kd"][0, 0]), R, t, k_surf, device)
+
+  def factor(self, it, steps):
+    """the combined fit's ramp factor at 1-indexed step it"""
+    if self.ramp <= 0:
+      return 1.0
+    return min(1.0, it / (self.ramp * steps))
+
+  def value(self, p, j):
+    """(penalty, parts) of render params p (fit_3dgs.render's dict: means, scales, quats, opacities) on view j's slots, the
+    offset taken from view j's own depth-peel points."""
+    geo = self.geos[j]
+    flat = {"opacities": p["opacities"], "scales": p["scales"], "quats": p["quats"], "offset": p["means"] - geo.anchor}
+    return self.sf.penalty(flat, geo, self.s, self.delta, self.weights, self.cull, True)
+
+  def term(self, p, j, stage, it, factor=1.0):
+    lam = self.lams[j] * factor
+    if lam <= 0:
+      return None
+    pen, parts = self.value(p, j)
+    if self.log_every and it % self.log_every == 0:
+      self.log.append((stage, it, j, lam, float(pen.detach()), {k: float(v) for k, v in parts.items()}))
+    return lam * pen
+
+
+def smooth_active(cfg):
+  sc = cfg.get("smooth")
+  return sc is not None and (float(sc.get("lam", 0.0)) > 0 or bool(sc.get("lam_views")))
+
+
+def smooth_lams(cfg, train):
+  """lam per training view: smooth.lam_views[v] (a {local view: lam} mapping, or a json file of one) where given, else
+  smooth.lam."""
+  sc = cfg.smooth
+  lv = sc.get("lam_views")
+  if isinstance(lv, str):
+    with open(lv) as f:
+      lv = json.load(f)
+  lv = {int(k): float(x) for k, x in (dict(lv) if lv else {}).items()}
+  return [lv.get(int(v), float(sc.lam)) for v in train]
+
+
+def fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step=None, gen=None, smooth=None):
   """The combined fit, in place on `params` (per-anchor, requires_grad). anchors_t: {"pos": (A,3), "labels": [per-view slot ->
   anchor (N_v,)], "levels": [per-view (N_v,)]} on the device, views indexed like cams. Each step: subset view and camera drawn
-  independently from the training views; gen: the noise-background generator (loss.background noise). Returns (photometric,
-  total) per-step losses (numpy)."""
+  independently from the training views; gen: the noise-background generator (loss.background noise); smooth: a SmoothPenalty
+  (None: off, the plain fit; not in the fast loop). Returns (photometric, total) per-step losses (numpy)."""
   if cfg.get("fast_step", False):   # the fast loop (anchored_fast.py): same result to float noise
+    if smooth is not None:
+      raise SystemExit("smooth (the fit-time smoothness penalty) is only in the reference loop: set fast_step=false")
     import anchored_fast
     return anchored_fast.fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step, gen)
   background = check_background(cfg)
@@ -370,11 +450,16 @@ def fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step=None,
     sv = int(rng.choice(views))
     cam = int(rng.choice(views))
     idx, lev = anchors_t["labels"][sv], anchors_t["levels"][sv]
-    rgb, gt = step_target(cams, gather(params, anchors_t["pos"], idx, lev), cam, background, gen)
+    p = gather(params, anchors_t["pos"], idx, lev)
+    rgb, gt = step_target(cams, p, cam, background, gen)
     photo = photometric(dssim, rgb, gt, float(cfg.loss.lambda_dssim))
     opt["offset"].param_groups[0]["lr"] = lrs["offset"] * exp_factor(
       it, steps, float(cfg.combined.offset_lr_start), float(cfg.combined.offset_lr_end))
     loss = photo
+    if smooth is not None:
+      t = smooth.term(p, sv, "combined", it, smooth.factor(it, steps))
+      if t is not None:
+        loss = photo + t
     for o in opt.values():
       o.zero_grad(set_to_none=True)
     loss.backward()
@@ -386,11 +471,14 @@ def fit_combined(params, anchors_t, cams, cfg, scene_extent, rng, log_step=None,
   return torch.stack(photo_log).cpu().numpy(), torch.stack(loss_log).cpu().numpy()
 
 
-def finetune(flat, cams, cfg, scene_extent, rng, log_step=None, gen=None):
+def finetune(flat, cams, cfg, scene_extent, rng, log_step=None, gen=None, smooth=None, view=None):
   """Per-view fine-tune of a flattened subset (view_params; offset/scales/quats/opacities/sh0 trained, means_original frozen),
   in place, fresh Adam; cameras drawn from all training views; offset lr exponential pos_lr_start -> pos_lr_end (x the combined
-  base); gen: the noise-background generator (loss.background noise). Returns (photometric, total) per-step losses (numpy)."""
+  base); gen: the noise-background generator (loss.background noise); smooth + view: a SmoothPenalty and the subset's training-view
+  index (None: off; not in the fast loop). Returns (photometric, total) per-step losses (numpy)."""
   if cfg.get("fast_step", False):
+    if smooth is not None:
+      raise SystemExit("smooth (the fit-time smoothness penalty) is only in the reference loop: set fast_step=false")
     import anchored_fast
     return anchored_fast.finetune(flat, cams, cfg, scene_extent, rng, log_step, gen)
   background = check_background(cfg)
@@ -404,11 +492,16 @@ def finetune(flat, cams, cfg, scene_extent, rng, log_step=None, gen=None):
   photo_log, loss_log = [], []   # detached GPU scalars, copied to the host once at the end (no per-step sync)
   for it in range(1, steps + 1):
     cam = int(rng.choice(views))
-    rgb, gt = step_target(cams, flat_render_params(flat), cam, background, gen)
+    p = flat_render_params(flat)
+    rgb, gt = step_target(cams, p, cam, background, gen)
     photo = photometric(dssim, rgb, gt, float(cfg.loss.lambda_dssim))
     opt["offset"].param_groups[0]["lr"] = lrs["offset"] * exp_factor(
       it, steps, float(cfg.finetune.pos_lr_start), float(cfg.finetune.pos_lr_end))
     loss = photo
+    if smooth is not None:
+      t = smooth.term(p, view, "finetune", it)
+      if t is not None:
+        loss = photo + t
     for o in opt.values():
       o.zero_grad(set_to_none=True)
     loss.backward()
