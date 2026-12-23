@@ -167,7 +167,17 @@ def push_pull(v, w):
   return filled[:, :, :h, :wd]
 
 
-def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None):
+def _align_maps(y, s, align):
+  """fill_layers' sign alignment of the maps y (n, C, H, W) (in place) with sources s (n, H, W): -> (y, the maps' mean axes ev (n, 4))."""
+  q = y[:, QUAT]                                                  # (n, 4, H, W)
+  ev = torch.linalg.eigh(torch.einsum("nihw,njhw->nij", q * s[:, None].to(q.dtype), q))[1][..., -1]   # (n, 4)
+  if align:
+    sign = torch.where(torch.einsum("ni,nihw->nhw", ev, q) < 0, -1.0, 1.0).to(q.dtype)
+    y[:, QUAT] = q * sign[:, None]
+  return y, ev
+
+
+def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None, groups=None):
   """x (N, C, H, W) raw x0 maps (one layer each), src / dst (N, H, W) bool -> x with its dst slots filled from its src slots
   (a new tensor; the other slots unchanged). fs_compute.fill_layer per map: quaternions sign-aligned to the map's mean axis
   (principal eigenvector of sum q q^T over src) before the push-pull, renormalized (an average that cancels: the mean axis) and
@@ -176,7 +186,10 @@ def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None):
   mean axis where the average cancels), no w >= 0. mix_alpha (method mix; None: push-pull): every dst slot = mix_alpha * its
   nearest src slot's value (nearest_index, of the values the push-pull averages: sign-aligned or as stored) + (1 - mix_alpha) *
   the push-pull's; the quaternion part of the push-pull renormalized first and the mix renormalized again (the mean axis where it
-  cancels), w >= 0 after only with align."""
+  cancels), w >= 0 after only with align. groups (train_gs.fill_batch: a batch's B volumes as B * L maps): the mean axes and the sign
+  alignment per consecutive group of that many maps, by exactly the calls a fill_layers of that group alone makes (the covariance
+  einsum and eigh depend on the batch on CUDA), the push-pull and everything after it on all maps at once (every map on its own):
+  the result is the per-group calls', bit for bit (tests/test_fill_batch_batched.py)."""
   out = x.clone()
   has_src, has_dst = src.flatten(1).any(1), dst.flatten(1).any(1)
   for i in torch.nonzero(has_dst & ~has_src)[:, 0].tolist():
@@ -184,12 +197,19 @@ def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None):
   idx = torch.nonzero(has_dst & has_src)[:, 0]
   if not len(idx):
     return out
-  y, s, d = x[idx].clone(), src[idx], dst[idx]
-  q = y[:, QUAT]                                                  # (n, 4, H, W)
-  ev = torch.linalg.eigh(torch.einsum("nihw,njhw->nij", q * s[:, None].to(q.dtype), q))[1][..., -1]   # (n, 4)
-  if align:
-    sign = torch.where(torch.einsum("ni,nihw->nhw", ev, q) < 0, -1.0, 1.0).to(q.dtype)
-    y[:, QUAT] = q * sign[:, None]
+  s, d = src[idx], dst[idx]
+  if groups is None:
+    y, ev = _align_maps(x[idx].clone(), s, align)
+  else:   # (idx is ascending: the groups' maps in turn)
+    ys, evs = [], []
+    for g0 in range(0, len(x), int(groups)):
+      g = slice(g0, g0 + int(groups))
+      ig = torch.nonzero(has_dst[g] & has_src[g])[:, 0]
+      if len(ig):
+        yg, eg = _align_maps(x[g][ig].clone(), src[g][ig], align)
+        ys.append(yg)
+        evs.append(eg)
+    y, ev = torch.cat(ys), torch.cat(evs)
   f = push_pull(y if pyramid_dtype is None else y.to(pyramid_dtype), s).to(y.dtype)
 
   def unit(q):   # renormalized; the map's mean axis where the average cancels
@@ -209,7 +229,7 @@ def fill_layers(x, src, dst, pyramid_dtype=None, align=True, mix_alpha=None):
 
 
 def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None, method="pushpull", align=True, mix_alpha=0.5,
-            freed_opacity="off", off=OFF_LOGIT):
+            freed_opacity="off", off=OFF_LOGIT, groups=None):
   """The fill of one grid's raw x0 (C, L, H, W) (tensor, any float dtype, any device): free (L, H, W) bool (None: no free slots)
   filled from the kept hit slots and set to OFF_LOGIT; then (nohit) the slots without a hit filled from all hit slots
   (fs_compute.run_one's T1 and whole-layer passes). -> (C, L, H, W) float32. pyramid_dtype: the push-pulls' (float32 by default:
@@ -217,17 +237,20 @@ def fill_x0(x0, hit, free=None, nohit=True, dtype=FILL_DTYPE, pyramid_dtype=None
   method: pushpull | nearest (copy the nearest source slot, nearest_index; every map on its own, so L may be a batch's B * L).
   align: fill_layers' (push-pull, mix). mix_alpha: method mix's (fill_layers; every map on its own, so L may be B * L here too).
   freed_opacity: off (the free slots' opacity OFF_LOGIT) | keep (their own value in x0, in `dtype`). off: the value "off" is in the
-  x0's opacity channel (off_value(the encoding); OFF_LOGIT for the logit form)."""
+  x0's opacity channel (off_value(the encoding); OFF_LOGIT for the logit form). groups (method pushpull; train_gs.fill_batch, L = a
+  batch's B * L maps): fill_layers' -- every group of that many layers filled as by its own fill_x0 call, bit for bit."""
+  if groups is not None and method != "pushpull":
+    raise ValueError(f"fill_x0: groups only for method pushpull, got {method!r}")
   if method not in FILL_METHODS:
     raise ValueError(f"fill_x0: method must be one of {FILL_METHODS}, got {method!r}")
   if freed_opacity not in FILL_FREED_OPACITIES:
     raise ValueError(f"fill_x0: freed_opacity must be one of {FILL_FREED_OPACITIES}, got {freed_opacity!r}")
   with torch.autocast(device_type=x0.device.type, enabled=False):   # (eval_diffusion reads its volumes under bf16 autocast: the
     return _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha,   # fill in `dtype` regardless; eigh)
-                    freed_opacity, off)
+                    freed_opacity, off, groups)
 
 
-def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha, freed_opacity="off", off=OFF_LOGIT):
+def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alpha, freed_opacity="off", off=OFF_LOGIT, groups=None):
   hit = hit.to(x0.device, torch.bool)
   x = x0.to(dtype).transpose(0, 1)                                # (L, C, H, W)
   if method == "const":   # (the model sets the no-hit targets: they are 0 in normalized units)
@@ -238,13 +261,13 @@ def _fill_x0(x0, hit, free, nohit, dtype, pyramid_dtype, method, align, mix_alph
     if method == "nearest":
       x = copy_from(x, nearest_index(hit & ~free), free)
     else:
-      x = fill_layers(x, hit & ~free, free, pyramid_dtype, align, mix_alpha if method == "mix" else None)
+      x = fill_layers(x, hit & ~free, free, pyramid_dtype, align, mix_alpha if method == "mix" else None, groups)
     x[:, 0] = torch.where(free, torch.full_like(x[:, 0], off) if own is None else own, x[:, 0])
   if nohit:
     if method == "nearest":
       x = copy_from(x, nearest_index(hit), ~hit)
     else:
-      x = fill_layers(x, hit, ~hit, pyramid_dtype, align, mix_alpha if method == "mix" else None)
+      x = fill_layers(x, hit, ~hit, pyramid_dtype, align, mix_alpha if method == "mix" else None, groups)
   return x.transpose(0, 1).float().contiguous()
 
 

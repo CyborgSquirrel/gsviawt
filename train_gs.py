@@ -126,26 +126,24 @@ def x0_fill(cfg):
 
 def fill_batch(batch, device, nohit, method="pushpull", align=True, mix_alpha=0.5, freed_opacity="off", off=gs_fill.OFF_LOGIT):
   """diffusion.fill on the device: a batch whose items the loader left unfilled ("fill_pending": GridTargetDataset with
-  fill_in_loader False) gets its x0_raw filled here (gs_fill.fill_x0 per volume, on the half-precision x0 the loader ships ->
-  float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged. method nearest: all
-  volumes' maps in one fill_x0 call (every map is filled on its own: the per-volume result); method mix: the same, with align and
-  mix_alpha. align: gs_fill.quat_align. freed_opacity: diffusion.fill.freed_opacity (fill_x0's). off: gs_fill.off_value."""
+  fill_in_loader False) gets its x0_raw filled here (gs_fill.fill_x0 of each volume, on the half-precision x0 the loader ships ->
+  float32) from its hit mask and "fill_free" masks; those two keys are removed. Any other batch: unchanged. All volumes' maps go
+  into one fill_x0 call: method nearest / mix (every map is filled on its own: the per-volume result); method pushpull with
+  groups=L (the mean axes and sign alignment per volume, as its own call makes them; the push-pull batched): the per-volume
+  result bit for bit; const: nothing to fill. align: gs_fill.quat_align. freed_opacity: diffusion.fill.freed_opacity (fill_x0's).
+  off: gs_fill.off_value."""
   if "fill_pending" not in batch:
     return batch
   batch.pop("fill_pending")
   free = batch.pop("fill_free", None)
   hit = batch["source"]["hit"]
   x0 = batch["x0_raw"].to(device)
-  if method in ("nearest", "mix"):
-    b, c, l, h, w = x0.shape
-    flat = lambda m: m.to(device).reshape(b * l, h, w)
-    out = gs_fill.fill_x0(x0.transpose(0, 1).reshape(c, b * l, h, w), flat(hit), None if free is None else flat(free), nohit,
-                          method=method, align=align, mix_alpha=mix_alpha, freed_opacity=freed_opacity, off=off)
-    batch["x0_raw"] = out.reshape(c, b, l, h, w).transpose(0, 1).contiguous()
-    return batch
-  batch["x0_raw"] = torch.stack([gs_fill.fill_x0(x0[i], hit[i].to(device), None if free is None else free[i].to(device), nohit,
-                                                 method=method, align=align, freed_opacity=freed_opacity, off=off)
-                                 for i in range(x0.shape[0])])
+  b, c, l, h, w = x0.shape
+  flat = lambda m: m.to(device).reshape(b * l, h, w)
+  out = gs_fill.fill_x0(x0.transpose(0, 1).reshape(c, b * l, h, w), flat(hit), None if free is None else flat(free), nohit,
+                        method=method, align=align, mix_alpha=mix_alpha, freed_opacity=freed_opacity, off=off,
+                        groups=l if method == "pushpull" else None)
+  batch["x0_raw"] = out.reshape(c, b, l, h, w).transpose(0, 1).contiguous()
   return batch
 
 
