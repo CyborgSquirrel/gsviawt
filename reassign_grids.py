@@ -238,7 +238,8 @@ def run_check(cfg):
                                                                                                    ps[("sorted", form)])]))
         e[f"psnr_{form}"] = [psnr(ps[("orig", form)]), psnr(ps[("sorted", form)])]
       ok = (e["rows_permuted_exact"] and e["x0_non_offset_exact"] and e["decoded_mean_err_fp"] <= float(cfg.mean_tol_fp)
-            and all(e[f"render_{f}_max_abs_diff"] <= float(cfg.render_tol) and abs(e[f"psnr_{f}"][1] - e[f"psnr_{f}"][0]) <=
+            and all(e[f"render_{f}_max_abs_diff"] <= float(cfg.render_tol) and e[f"render_{f}_mean_abs_diff"] <=
+                    float(cfg.render_mean_tol) and abs(e[f"psnr_{f}"][1] - e[f"psnr_{f}"][0]) <=
                     float(cfg.psnr_tol_db) for f in ("raw", "decoded")))
       e["ok"] = bool(ok)
       res.append(e)
@@ -249,7 +250,7 @@ def run_check(cfg):
                e["rows_permuted_exact"], e["x0_non_offset_exact"], e["decoded_mean_err_fp"], e["render_raw_max_abs_diff"],
                e["render_decoded_max_abs_diff"], e["render_raw_mean_abs_diff"], e["render_decoded_mean_abs_diff"], *e["psnr_raw"], *e["psnr_decoded"], "OK" if ok else "FAILED")
   with open(os.path.join(out, "check.json"), "w") as fj:
-    json.dump({"grids": res, "n": len(res), "failed": bad, "render_tol": float(cfg.render_tol), "psnr_tol_db": float(cfg.psnr_tol_db), "mean_tol_fp": float(cfg.mean_tol_fp)},
+    json.dump({"grids": res, "n": len(res), "failed": bad, "render_tol": float(cfg.render_tol), "render_mean_tol": float(cfg.render_mean_tol), "psnr_tol_db": float(cfg.psnr_tol_db), "mean_tol_fp": float(cfg.mean_tol_fp)},
               fj, indent=1)
   if bad:
     raise RuntimeError(f"CHECK_FAILED rows {bad}")

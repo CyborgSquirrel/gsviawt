@@ -32,8 +32,9 @@ n_check: 12           # check: grids re-read + rendered
 check_grids: null     # check: the sorted packed file (null: <out_dir>/grids.h5)
 held_views: [45, 46, 47, 48, 49]
 k_surf: 2.0           # check: (view_geo's pair test; unused by the render)
-render_tol: 0.00392   # check: max |pixel difference| (held-out views, [0, 1] RGB) sorted vs input: under 1/255 (the Gaussians
-                      # are the same, bit for bit; gsplat composites depth ties in another order)
+render_mean_tol: 1.0e-5   # check: mean |pixel difference| (held-out views, [0, 1] RGB) sorted vs input (the Gaussians are the
+                          # same bit for bit; gsplat blends them in another order and the raw means are re-anchored to the slot)
+render_tol: 0.05      # check: max |pixel difference| (a loose bound: a lone pixel at gsplat's transmittance cut-off can flip)
 psnr_tol_db: 1.0e-3   # check: |held-out PSNR sorted - input| per grid (mean over the held-out views)
 mean_tol_fp: 1.0e-3   # check: max |decoded mean difference| in pixel footprints
 
