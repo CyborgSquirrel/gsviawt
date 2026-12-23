@@ -152,3 +152,41 @@ def test_noise_background_refused():
   with pytest.raises(ValueError, match="fast_step"):
     an.fit_combined(init(anchors), anchors_t, cams, config("noise", fast_step=True), 2.0, np.random.default_rng(0),
                     gen=an.noise_generator("cpu", 0))
+
+
+def test_smooth_hook_equals_reference(toy, tmp_path):
+  """the fit-time smoothness hook (anchored_3dgs.SmoothPenalty) in the fast loop == in the reference loop (combined + fine-tune)"""
+  import test_anchored_smooth as tas
+  views = tas.views_of(tmp_path, 3)
+  cfg0 = tas.smooth_cfg(lam=0.05, ramp=0.3)
+  anchors = an.build_anchors(views, 1.0, 3)
+  sc = anchors["slot_counts"]
+  anchors_t = {"pos": torch.tensor(anchors["pos"], dtype=torch.float32),
+               "labels": [torch.tensor(x) for x in an.per_view(anchors["labels"], sc)],
+               "levels": [torch.tensor(x) for x in an.per_view(anchors["levels"], sc)]}
+  cams = an.Cameras(views, torch.device("cpu"))
+  out = {}
+  for fast in (False, True):
+    cfg = cfg0.copy()
+    OmegaConf.update(cfg, "combined.steps", 20)
+    OmegaConf.update(cfg, "finetune.steps", 10)
+    OmegaConf.update(cfg, "loss.background", "color")
+    OmegaConf.update(cfg, "fast_step", fast)
+    sp = an.SmoothPenalty(views, an.smooth_lams(cfg, [0, 1, 2]), cfg, torch.device("cpu"), log_every=5)
+    torch.manual_seed(0)
+    p = {k: v.requires_grad_(True) for k, v in an.init_params(anchors, 3, 0.1, torch.device("cpu")).items()}
+    photo, loss = an.fit_combined(p, anchors_t, cams, cfg, 1.0, np.random.default_rng(0), None, an.noise_generator("cpu", 0),
+                                  smooth=sp)
+    assert (loss > photo).any()
+    p = {k: v.detach() for k, v in p.items()}
+    flat = an.view_params(p, anchors_t["pos"], anchors_t["labels"][1], anchors_t["levels"][1])
+    fphoto, floss = an.finetune(flat, cams, cfg, 1.0, np.random.default_rng(1), None, an.noise_generator("cpu", 1), smooth=sp,
+                                view=1)
+    out[fast] = (p, photo, loss, flat, fphoto, floss, [(s, i, j) for s, i, j, *_ in sp.log], [x[4] for x in sp.log])
+  r, f = out[False], out[True]
+  for a, b in ((r[1], f[1]), (r[2], f[2]), (r[4], f[4]), (r[5], f[5]), (r[7], f[7])):
+    np.testing.assert_allclose(b, a, rtol=1e-4, atol=1e-7)
+  assert r[6] == f[6]                  # the hook logged the same (stage, step, view) entries
+  for k in an.PARAM_KEYS:
+    assert (f[0][k] - r[0][k]).norm() <= 1e-3 * (r[0][k]).norm() + 1e-7, k
+    assert (f[3][k] - r[3][k]).norm() <= 1e-3 * (r[3][k]).norm() + 1e-7, k
