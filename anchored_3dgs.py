@@ -427,13 +427,23 @@ def smooth_active(cfg):
 
 def smooth_lams(cfg, train):
   """lam per training view: smooth.lam_views[v] (a {local view: lam} mapping, or a json file of one) where given, else
-  smooth.lam."""
+  smooth.lam. A json path containing '{M}' is a per-mesh template (shard mode: every mesh its own calibrated lams), filled
+  with cfg.mesh_index; that file must then list every training view (no fallback to smooth.lam)."""
   sc = cfg.smooth
   lv = sc.get("lam_views")
+  per_mesh = isinstance(lv, str) and "{M}" in lv
   if isinstance(lv, str):
+    if per_mesh:
+      if cfg.get("mesh_index") is None:
+        raise SystemExit(f"smooth.lam_views {lv!r} is a per-mesh template ({{M}}) but mesh_index is not set")
+      lv = lv.replace("{M}", str(int(cfg.mesh_index)))
     with open(lv) as f:
       lv = json.load(f)
   lv = {int(k): float(x) for k, x in (dict(lv) if lv else {}).items()}
+  if per_mesh:
+    missing = [int(v) for v in train if int(v) not in lv]
+    if missing:
+      raise SystemExit(f"smooth.lam_views (mesh {int(cfg.mesh_index)}): no lam for training views {missing}")
   return [lv.get(int(v), float(sc.lam)) for v in train]
 
 
