@@ -127,10 +127,64 @@ def quantities(flat, geo, log_floor=float(np.log(0.1)), elementwise=True):
           "offset": (flat["offset"] @ geo.R.T) / geo.foot[:, None]}
 
 
-def penalty(flat, geo, s, delta, weights, cull, elementwise=True):
+KINDS = ("pair", "blur")
+
+
+def blur_table(idx, valid_shape, z, foot, k_surf, radius, sigma, device):
+  """Neighbour rows + normalized weights ((N, (2r+1)^2) each) of the depth-gated, masked Gaussian blur around every slot
+  (bla/smooth_blur): the (2r+1)^2 window of the slot's own depth-peel layer, hit slots only, kept iff |z_j - z_c| <= k_surf x
+  foot_c (the centre's footprint; the centre itself always), weight exp(-(dx^2 + dy^2) / (2 sigma^2)), normalized by the kept weights.
+  Window cells not kept point at the centre with weight 0. z, foot: the slots' depth-peel depth and footprint (grid.idx order)."""
+  li, yi, xi = (np.asarray(a, np.int64) for a in idx)
+  z, foot = np.asarray(z, np.float64), np.asarray(foot, np.float64)
+  L, H, W = valid_shape
+  n = len(li)
+  slot = -np.ones((L, H, W), np.int64)
+  slot[li, yi, xi] = np.arange(n)
+  self_ = np.arange(n)
+  rows, wts = [], []
+  for dy in range(-radius, radius + 1):
+    for dx in range(-radius, radius + 1):
+      y, x = yi + dy, xi + dx
+      ok = (y >= 0) & (y < H) & (x >= 0) & (x < W)
+      j = np.full(n, -1, np.int64)
+      j[ok] = slot[li[ok], y[ok], x[ok]]
+      ok = j >= 0
+      ok[ok] &= np.abs(z[j[ok]] - z[ok]) <= float(k_surf) * foot[ok]
+      rows.append(np.where(ok, j, self_))
+      wts.append(ok * np.exp(-0.5 * (dx * dx + dy * dy) / float(sigma) ** 2))
+  rows, wts = np.stack(rows, 1), np.stack(wts, 1)
+  wts /= wts.sum(1, keepdims=True)
+  return torch.tensor(rows, device=device), torch.tensor(wts, device=device, dtype=torch.float32)
+
+
+def blur_penalty(flat, geo, s, delta, weights, blur, elementwise=True):
+  """kind blur: sum_g w_g mean_{slots, channels} Huber_delta(v_g - stopgrad(blur(v_g))), v_g = quantity_g / s_g, over ALL slots
+  (culled Gaussians included; no cull drop). blur = blur_table(...). -> (total, {group: detached value})."""
+  q = quantities(flat, geo, elementwise=elementwise)
+  rows, wts = blur
+  tot, parts = flat["opacities"].new_zeros(()), {}
+  for g, w in weights.items():
+    if not w:
+      continue
+    v = q[g] / s[g]
+    with torch.no_grad():
+      t = (v[rows] * wts[..., None]).sum(1)
+    h = F.huber_loss(v, t, delta=delta, reduction="mean")
+    parts[g] = h.detach()
+    tot = tot + float(w) * h
+  return tot, parts
+
+
+def penalty(flat, geo, s, delta, weights, cull, elementwise=True, kind="pair", blur=None):
   """sum_g w_g mean_{pairs, channels} Huber_delta(Delta_g / s_g); opacity pairs with a culled end (logit < cull) dropped.
   geo.gate dist3d: only the pairs whose current centres (flat offset + geo.anchor) are within gate_k x min footprint (detached,
-  every call; the mean is over these active pairs). -> (total, {group: detached value})."""
+  every call; the mean is over these active pairs). kind blur: blur_penalty (blur = its table; cull unused).
+  -> (total, {group: detached value})."""
+  if kind == "blur":
+    return blur_penalty(flat, geo, s, delta, weights, blur, elementwise)
+  if kind != "pair":
+    raise ValueError(f"penalty kind must be one of {KINDS}, got {kind!r}")
   q = quantities(flat, geo, elementwise=elementwise)
   tot, parts = flat["opacities"].new_zeros(()), {}
   I0, J0 = geo.I, geo.J
@@ -238,8 +292,9 @@ def load_mesh(h5_path, rows, train, held, device):
   return views, cams, held_cams, scene_extent
 
 
-def view_geo(view, grid, k_surf, device):
-  """Geo of a grid from its own view's depth peel; checks the grid's slots == the view's hits."""
+def view_geo(view, grid, k_surf, device, pc=None):
+  """Geo of a grid from its own view's depth peel; checks the grid's slots == the view's hits. pc (PenCfg) of kind blur: also
+  geo.blur = blur_table(...) of the slots."""
   depth = view["depth"]                                    # (H, W, L)
   valid = depth > 0
   if grid.valid.shape != tuple(np.transpose(valid, (2, 0, 1)).shape) or not np.array_equal(grid.valid, valid.transpose(2, 0, 1)):
@@ -258,6 +313,8 @@ def view_geo(view, grid, k_surf, device):
   err = np.abs(geo.anchor.cpu().numpy() - pts[yi, xi, li]).max() / max(float(np.abs(pts).max()), 1e-9)
   if err > 1e-4:
     raise RuntimeError(f"depth-peel points disagree with unproject_depth_peel (rel err {err:.2g})")
+  if pc is not None and pc.kind == "blur":
+    geo.blur = blur_table(grid.idx, grid.valid.shape, z, geo.foot_np, k_surf, pc.blur_radius, pc.blur_sigma, device)
   return geo
 
 
@@ -273,7 +330,10 @@ def finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, fa
   loop below. packed: gsplat packed mode (fast path only; False: 5-12 % less GPU time per step, same result to float noise)."""
   if fast:
     import smooth_fast
-    return smooth_fast.finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, packed=packed)
+    pen_fn = None
+    if pc.kind == "blur" and lam > 0:   # (the fast loop with the eager blur penalty; pair: smooth_fast's FastPenalty)
+      pen_fn = lambda f: penalty(f, geo, s, pc.delta, pc.weights, pc.cull, pc.elementwise, "blur", geo.blur)
+    return smooth_fast.finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, packed=packed, penalty_fn=pen_fn)
   import anchored_3dgs as an
   from module import DSSIMLoss
   background = an.check_background(fit)
@@ -292,7 +352,7 @@ def finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, fa
                                                                           float(fit.finetune.pos_lr_end))
     loss = photo
     if lam > 0:
-      pen, _ = penalty(flat, geo, s, pc.delta, pc.weights, pc.cull, pc.elementwise)
+      pen, _ = penalty(flat, geo, s, pc.delta, pc.weights, pc.cull, pc.elementwise, pc.kind, getattr(geo, "blur", None))
       loss = photo + lam * pen
       pen_log.append(pen.detach())
     for o in opt.values():
@@ -308,8 +368,17 @@ def finetune(flat, cams, fit, scene_extent, steps, lam, geo, s, pc, rng, gen, fa
 
 
 class PenCfg:
+  """kind pair (default): the pair penalty; keep_culled: its opacity pairs with a culled end are NOT dropped (cull = -inf).
+  kind blur: blur_penalty over every slot (blur_radius, blur_sigma; culled Gaussians included, cull unused)."""
+
   def __init__(self, cfg):
     self.delta, self.cull, self.elementwise = float(cfg.delta), float(cfg.cull), bool(cfg.elementwise)
+    self.kind, self.keep_culled = str(cfg.get("kind", "pair")), bool(cfg.get("keep_culled", False))
+    if self.kind not in KINDS:
+      raise SystemExit(f"kind must be one of {KINDS}, got {self.kind!r}")
+    if self.keep_culled:
+      self.cull = float("-inf")
+    self.blur_radius, self.blur_sigma = int(cfg.get("blur_radius", 2)), float(cfg.get("blur_sigma", 3.0))
     self.weights = {g: float(w) for g, w in cfg.weights.items() if g in GROUPS}
     if set(cfg.weights) - set(GROUPS):
       raise SystemExit(f"weights: unknown groups {sorted(set(cfg.weights) - set(GROUPS))} (known {GROUPS})")
@@ -334,9 +403,10 @@ def one_grid(cfg, sh, m, v, name, ref, views, cams, held_cams, scene_extent, tra
     raise RuntimeError(f"{name}: fit config background {fit.loss.background} held {fit.regression.held_views}")
   if abs(float(g.attrs["scene_extent"]) - scene_extent) > 1e-4 * scene_extent:
     raise RuntimeError(f"{name}: scene_extent {g.attrs['scene_extent']} != {scene_extent}")
-  geo = view_geo(views[v], g, cfg.k_surf, device)
+  geo = view_geo(views[v], g, cfg.k_surf, device, pc)
   flat = from_grid(g.rows, geo.anchor, device)
   j = train.index(v)
+  blur = getattr(geo, "blur", None)
   key = [int(sh), int(m), int(v)]
   with torch.no_grad():
     p = an.flat_render_params(flat)
@@ -345,7 +415,7 @@ def one_grid(cfg, sh, m, v, name, ref, views, cams, held_cams, scene_extent, tra
     gen0 = an.noise_generator(device, [12345] + key)
     L0 = float(np.mean([float(an.photometric(dssim, *an.step_target(cams, p, i, "color", gen0), float(fit.loss.lambda_dssim)))
                         for i in range(len(cams))]))
-    P0, parts0 = penalty(flat, geo, s, pc.delta, pc.weights, pc.cull, pc.elementwise)
+    P0, parts0 = penalty(flat, geo, s, pc.delta, pc.weights, pc.cull, pc.elementwise, pc.kind, blur)
     P0 = float(P0)
     psnr0 = {"held": psnr_views(p, held_cams, range(len(held_cams))), "anchor": psnr_views(p, cams, [j])[0]}
   lam = calibrate_lam(cfg.frac, L0, P0, cfg.min_p0)
@@ -358,7 +428,7 @@ def one_grid(cfg, sh, m, v, name, ref, views, cams, held_cams, scene_extent, tra
   torch.cuda.synchronize(); t_loop = time.perf_counter() - t1
   with torch.no_grad():
     p = an.flat_render_params(flat)
-    P1, parts1 = penalty(flat, geo, s, pc.delta, pc.weights, pc.cull, pc.elementwise)
+    P1, parts1 = penalty(flat, geo, s, pc.delta, pc.weights, pc.cull, pc.elementwise, pc.kind, blur)
     psnr1 = {"held": psnr_views(p, held_cams, range(len(held_cams))), "anchor": psnr_views(p, cams, [j])[0]}
   rows = to_rows(flat)
   info = {"name": name, "row": ref.row, "mesh": m, "view": v, "N": len(g.idx[0]), "pairs": geo.n_pairs, "pairs_all": geo.n_pairs_all,
@@ -369,8 +439,10 @@ def one_grid(cfg, sh, m, v, name, ref, views, cams, held_cams, scene_extent, tra
           "culled_after": float((rows["gaussian_opacities"] < 1 / 255).mean()),
           "sec_loop": t_loop, "ms_per_step": 1000 * t_loop / max(1, int(cfg.steps)), "sec_total": None}
   record = {"steps": int(cfg.steps), "frac": float(cfg.frac), "delta": pc.delta, "weights": pc.weights, "k_surf": float(cfg.k_surf),
-            "cull": pc.cull, "fast_step": bool(cfg.fast_step), "render_packed": bool(cfg.render_packed), "lam": lam, "L0": L0, "P0": P0,
+            "cull": float(cfg.cull), "fast_step": bool(cfg.fast_step), "render_packed": bool(cfg.render_packed), "lam": lam, "L0": L0, "P0": P0,
             "seed": int(cfg.seed), "source_grids": ref.path, "code": cfg.code_tag}
+  if pc.kind != "pair" or pc.keep_culled:   # (recorded only off the default, so default grids keep their exact attr)
+    record.update({"kind": pc.kind, "keep_culled": pc.keep_culled, "blur_radius": pc.blur_radius, "blur_sigma": pc.blur_sigma})
   write_grid(os.path.join(out, "grids_sparse", name), src, rows, {"smooth_finetune": json.dumps(record)})
   info["sec_total"] = time.perf_counter() - t0
   # (after the grid: a view counts as done when its grid exists; a json without its grid is rewritten on resume)

@@ -22,6 +22,13 @@ min_p0: 1.0e-8        # P0 below this (no pairs): lam = 0 (plain fine-tune)
 delta: 1.0            # Huber delta (in dataset-std units)
 k_surf: 2.0           # same-surface pairs: |z_i - z_j| <= k_surf * min footprint
 cull: -5.54           # opacity pairs with a logit below this (gsplat's 1/255 cull) are dropped
+kind: pair            # pair: Huber of 4-neighbour pair differences (above); blur (bla/smooth_blur): Huber_delta(v - stopgrad(blur(v)))
+                      # over every slot, v = quantity / s_g, blur = the depth-gated (|dz| <= k_surf x the centre's footprint,
+                      # same layer, hit slots) masked Gaussian window (blur_radius, blur_sigma) normalized by its kept weights;
+                      # culled Gaussians included (cull unused)
+keep_culled: false    # pair: true = opacity pairs with a culled end are kept too (no cull drop)
+blur_radius: 2        # blur: (2r+1)^2 window
+blur_sigma: 3.0
 elementwise: true     # log-covariance without batched matmuls (identical values, faster)
 fast_step: true       # the fine-tune loop of smooth_fast.py (fused / compiled / sync-free; same result to float noise, ~2x faster)
 render_packed: true   # gsplat packed mode in the fast loop (false: 5-12 % less GPU time per step, same result to float noise)
