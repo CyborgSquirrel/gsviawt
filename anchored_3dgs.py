@@ -375,9 +375,12 @@ class SmoothPenalty:
     if set(self.weights) - set(sf.GROUPS):
       raise SystemExit(f"smooth.weights: unknown groups {sorted(set(self.weights) - set(sf.GROUPS))} (known {sf.GROUPS})")
     self.s = {g: torch.tensor(list(sc.std[g]), device=device, dtype=torch.float32) for g in sf.GROUPS}
+    # pair gate (bla/smooth_gate): peel (missing key too) = the fixed depth-peel gate above; dist3d / none: smooth_finetune.Geo
+    self.gate, self.gate_k = str(sc.get("gate", "peel")), float(sc.get("gate_k", 2.0))
     self.geos = [self.view_geo(w, float(sc.k_surf), device) for w in views]
     self.log_every = int(log_every)
     self.log = []   # (stage, step, view, lam_eff, penalty, {group: part}) every log_every steps (synced there only)
+    self.pair_log = []   # (stage, step, view, active pairs, candidate pairs) at the same steps (dist3d: the gate's count)
 
   def view_geo(self, w, k_surf, device):
     """smooth_finetune.Geo of one view's slots in load_view order (idx = layer, v, u; camera = the OpenCV viewmat)."""
@@ -385,8 +388,11 @@ class SmoothPenalty:
     R, t = vm[:3, :3], vm[:3, 3]
     xyz_cam = w["points"].astype(np.float64) @ R.T + t
     valid = w["valid"]
+    if self.gate == "peel":   # exactly the pre-gate call
+      return self.sf.Geo((w["layer"], w["v"], w["u"]), (valid.shape[2], valid.shape[0], valid.shape[1]), xyz_cam,
+                         float(w["Kd"][0, 0]), R, t, k_surf, device)
     return self.sf.Geo((w["layer"], w["v"], w["u"]), (valid.shape[2], valid.shape[0], valid.shape[1]), xyz_cam,
-                       float(w["Kd"][0, 0]), R, t, k_surf, device)
+                       float(w["Kd"][0, 0]), R, t, k_surf, device, gate=self.gate, gate_k=self.gate_k)
 
   def factor(self, it, steps):
     """the combined fit's ramp factor at 1-indexed step it"""
@@ -408,6 +414,9 @@ class SmoothPenalty:
     pen, parts = self.value(p, j)
     if self.log_every and it % self.log_every == 0:
       self.log.append((stage, it, j, lam, float(pen.detach()), {k: float(v) for k, v in parts.items()}))
+      geo = self.geos[j]
+      act = int(geo.n_active) if geo.n_active is not None else geo.n_pairs
+      self.pair_log.append((stage, it, j, act, geo.n_pairs))
     return lam * pen
 
 

@@ -63,6 +63,10 @@ smooth:
   finetune: true        # also during the per-view fine-tune (that view's lam, no ramp)
   delta: 1.0            # = smooth_finetune.yaml's delta / k_surf / cull / weights / std
   k_surf: 2.0
+  gate: peel            # pair gate (bla/smooth_gate): peel = keep 4-neighbour same-layer pairs with |z_i - z_j| <= k_surf x min
+                        # footprint at the slots' depth-peel depths (fixed); dist3d = keep a pair while its two Gaussians' current
+                        # centres are within gate_k x min footprint (re-decided every step, detached); none = every both-hit pair
+  gate_k: 2.0           # dist3d's threshold in footprints (unused by peel / none)
   cull: -5.54
   weights:
     opacity: 1.0

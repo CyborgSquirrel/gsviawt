@@ -108,6 +108,8 @@ class FastPenalty:
   unweighted per-group values in GROUPS order, computed also for a weight-0 group). == smooth_finetune.penalty to float rounding."""
 
   def __init__(self, geo, s, delta, weights, cull):
+    if getattr(geo, "gate", "peel") == "dist3d":
+      raise ValueError("FastPenalty: the dist3d pair gate is dynamic -- only smooth_finetune.penalty has it")
     dev = geo.foot.device
     self.n_pairs = int(geo.I.numel())
     self.I = geo.I.reshape(1, -1).contiguous()

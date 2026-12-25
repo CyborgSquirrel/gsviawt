@@ -77,6 +77,8 @@ class Batch:
     self.R = torch.eye(3, device=device).repeat(B, 1, 1)
     I, J, pg = [], [], []
     for b, g in enumerate(geos):
+      if getattr(g, "gate", "peel") == "dist3d":
+        raise ValueError("smooth_batched: the dist3d pair gate is dynamic -- only smooth_finetune.penalty has it")
       self.p["quats"][b, self.N[b]:, 0] = 1.0
       self.foot[b, :self.N[b]] = g.foot
       self.R[b] = g.R

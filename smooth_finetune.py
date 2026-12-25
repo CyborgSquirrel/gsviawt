@@ -56,11 +56,22 @@ SQRT2 = float(np.sqrt(2.0))
 
 # ---------------------------------------------------------------------------------------------------------------- penalty
 
+GATES = ("peel", "dist3d", "none")
+
+
 class Geo:
   """View V's geometry of a grid's rows (grid.idx order): world -> camera rotation R, depth-peel points (camera frame and world),
-  footprints, the kept same-surface neighbour pairs (I, J)."""
+  footprints, the neighbour pairs (I, J) the penalty may use. Candidates: 4-neighbour slots of one depth-peel layer, both hit.
+  gate (bla/smooth_gate):
+    peel   (default): candidates kept iff |z_i - z_j| <= k_surf x min(foot_i, foot_j), z = the slots' depth-peel depths; fixed
+    dist3d: all candidates here; penalty() keeps a pair only while |mean_i - mean_j| <= gate_k x min(foot_i, foot_j) (the two
+            Gaussians' CURRENT centres, footprints at the peel depth), re-decided every call, detached
+    none:   all candidates, no depth / distance check."""
 
-  def __init__(self, idx, valid_shape, xyz_cam, fx, R, t, k_surf, device):
+  def __init__(self, idx, valid_shape, xyz_cam, fx, R, t, k_surf, device, gate="peel", gate_k=2.0):
+    if gate not in GATES:
+      raise ValueError(f"smooth gate must be one of {GATES}, got {gate!r}")
+    self.gate, self.gate_k = str(gate), float(gate_k)
     li, yi, xi = (np.asarray(a, np.int64) for a in idx)
     xyz_cam = np.asarray(xyz_cam, np.float64)
     R = np.asarray(R, np.float64)
@@ -78,8 +89,12 @@ class Geo:
       I.append(a[m]); J.append(b[m])
     I, J = np.concatenate(I), np.concatenate(J)
     z = xyz_cam[:, 2]
-    keep = np.abs(z[I] - z[J]) <= float(k_surf) * np.minimum(self.foot_np[I], self.foot_np[J])
-    self.n_pairs_all, self.n_pairs = len(I), int(keep.sum())
+    if gate == "peel":
+      keep = np.abs(z[I] - z[J]) <= float(k_surf) * np.minimum(self.foot_np[I], self.foot_np[J])
+    else:
+      keep = np.ones(len(I), bool)
+    self.n_pairs_all, self.n_pairs = len(I), int(keep.sum())   # dist3d: n_pairs = candidates (active ones: n_active)
+    self.n_active = None   # dist3d: the last penalty() call's active pair count (detached 0-d tensor; no sync)
     self.I = torch.tensor(I[keep], device=device)
     self.J = torch.tensor(J[keep], device=device)
 
@@ -114,14 +129,22 @@ def quantities(flat, geo, log_floor=float(np.log(0.1)), elementwise=True):
 
 def penalty(flat, geo, s, delta, weights, cull, elementwise=True):
   """sum_g w_g mean_{pairs, channels} Huber_delta(Delta_g / s_g); opacity pairs with a culled end (logit < cull) dropped.
-  -> (total, {group: detached value})."""
+  geo.gate dist3d: only the pairs whose current centres (flat offset + geo.anchor) are within gate_k x min footprint (detached,
+  every call; the mean is over these active pairs). -> (total, {group: detached value})."""
   q = quantities(flat, geo, elementwise=elementwise)
   tot, parts = flat["opacities"].new_zeros(()), {}
+  I0, J0 = geo.I, geo.J
+  if getattr(geo, "gate", "peel") == "dist3d":
+    with torch.no_grad():
+      m = flat["offset"].detach() + geo.anchor
+      ok = (m[I0] - m[J0]).norm(dim=-1) <= geo.gate_k * torch.minimum(geo.foot[I0], geo.foot[J0])
+      geo.n_active = ok.sum()
+    I0, J0 = I0[ok], J0[ok]
   for g, w in weights.items():
     if not w:
       continue
     v = q[g] / s[g]
-    I, J = geo.I, geo.J
+    I, J = I0, J0
     if g == "opacity":
       with torch.no_grad():
         ok = (flat["opacities"][I] >= cull) & (flat["opacities"][J] >= cull)
