@@ -71,7 +71,16 @@ fit:
   regression:
     held_views: [45, 46, 47, 48, 49]
   save_dense: false
-  batch:               # fit_batched: the validated setting (bla/fit_speed/throughput/README.md)
+  # full-fit smoothness penalty ("refit, reg all through", bla/smooth_fullfit run C / job 7017) with ONE constant lam for every
+  # view of every mesh (bla/smooth_lambda: 6e-4, the dataset-weighted pick; 7017 used per-grid calibrated lams, which need a
+  # stored fit). On during the whole combined fit (no ramp) and each view's 300-step fine-tune, as in 7017. Shards up to 73 were
+  # built with lam 0 (unsmoothed); every grid records it in config_json (smooth_fullfit / smooth_lam).
+  smooth:
+    lam: 6.0e-4
+    lam_views: null
+    ramp: 0.0
+    finetune: true
+  batch:              # fit_batched: the validated setting (bla/fit_speed/throughput/README.md)
     meshes: 4
     finetune: 15
     procs: 1

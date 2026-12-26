@@ -555,6 +555,8 @@ def run_group(hs, cfg, bc, steps_fn, device, writer):
       h["setup"]["smooth"] = {**OmegaConf.to_container(cfg.smooth, resolve=True), "lams": lams}
       sp = an.SmoothPenalty(h["views"], lams, h["cfg"], device)
       pens.append(sp)
+      log.info("mesh %d smoothness penalty on: lam per view %.3g..%.3g, ramp %.2f, finetune %s", h["M"], min(lams), max(lams),
+               float(cfg.smooth.ramp), bool(cfg.smooth.finetune))
       if bool(cfg.smooth.finetune):
         ft_pens.append(sp)
     if an.scale_reg_active(cfg):
