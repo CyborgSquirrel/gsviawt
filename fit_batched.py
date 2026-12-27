@@ -55,7 +55,7 @@ log = logging.getLogger(__name__)
 DONE = "DONE"
 INTERMEDIATES = ("anchors.npz", "combined.npz", "combined.done")   # deleted after packing
 BATCH_DEFAULTS = {"meshes": 4, "finetune": 16, "max_gaussians": 3.0e6, "fast_step": True, "procs": 1, "prefetch": True,
-                  "compile": True, "combined_lr_schedule": None, "fast_penalty": False}
+                  "compile": True, "combined_lr_schedule": None, "fast_penalty": True}
 PAD_OPACITY, PAD_SCALE = -30.0, -20.0
 
 
