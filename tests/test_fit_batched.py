@@ -336,8 +336,10 @@ def _e2e_cfg(h5, out, **kw):
   return OmegaConf.merge(cfg, kw)
 
 
-@pytest.mark.parametrize("fast,smooth", [(False, 0.0), (True, 0.0), (False, 0.5), (True, 0.5), (False, "scale"), (False, "per_mesh")])
-def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
+@pytest.mark.parametrize("fast,smooth,fastpen", [(False, 0.0, False), (True, 0.0, False), (False, 0.5, False), (True, 0.5, False),
+                                                 (False, "scale", False), (False, "per_mesh", False),
+                                                 (True, 0.5, True), (False, "scale", True), (True, "per_mesh", True)])
+def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth, fastpen):
   """fit_batched.fit_shard (2 meshes per combined batch, 2 views per fine-tune batch, merge in a worker process, pack) writes the
   grids fit_anchored.py writes (toy rasterizer, CPU: deterministic), the regression scores, DONE markers, then packs + cleans."""
   import glob
@@ -363,7 +365,7 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
       c.pop(k)
     fa.main.__wrapped__(c)
   cfg = _e2e_cfg(h5, bat_root, mesh_indices="all", packed=str(tmp_path / "grids.h5"),
-                 batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True},
+                 batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True, "fast_penalty": fastpen},
                  **({"smooth": {"lam_views": str(tmp_path / "lam_mesh{M}.json")}} if smooth == "per_mesh" else sm))
   fb.fit_shard(cfg)
   assert os.path.exists(tmp_path / "grids.h5") and not os.path.exists(bat_root / "grids_sparse")
@@ -386,7 +388,8 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth):
       for k in ref.rows:
         # with the smoothness term, the toy's near-isotropic Gaussians leave the quaternion a near-null direction of the loss:
         # Adam (eps 1e-15) turns 1e-9 float-order differences there into +-lr steps (losses and the other fields still agree)
-        tol = 2e-2 if (smooth and k == "gaussian_quats") else 2e-4
+        # (fast_penalty: the same, its other fields agree to ~1e-6; its quaternions differ from fast_penalty off by up to 3e-2)
+        tol = (5e-2 if fastpen else 2e-2) if (smooth and k == "gaussian_quats") else 2e-4
         assert np.allclose(got.rows[k], ref.rows[k], atol=tol), (M, v, k, np.abs(got.rows[k] - ref.rows[k]).max())
       for a in ("mesh_index", "primary_view_in_mesh", "num_gaussians", "scene_extent", "source_h5", "supervision_views_rows"):
         assert got.attrs[a] == ref.attrs[a], a
