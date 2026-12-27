@@ -17,8 +17,9 @@ batch:
   compile: true         # torch.compile the fast photometric (false: eager)
   procs: 1              # worker processes on this GPU, each a disjoint share of the meshes (mesh_indices[w::procs])
   prefetch: true        # merge (cluster_slots) of the next group in a spawned worker process (false: inline)
-  fast_penalty: false    # the fit-time smoothness penalty (smooth block) as ONE compiled, sync-free call per step over the batch
-                        # (smooth_fast.CombinedTables / FinetuneTables) instead of one smooth_finetune.penalty per mesh / view
+  fast_penalty: true     # the fit-time smoothness penalty (smooth block) as ONE compiled, sync-free call per step over the batch
+                        # (smooth_fast.CombinedTables / FinetuneTables) instead of one smooth_finetune.penalty per mesh / view;
+                        # default since the validation in bla/builder_fullsmooth/perf_penalty/README.md (false: the reference)
   combined_lr_schedule: null   # fewer-steps OPTION (not the default, not equivalent): {boost: k, shape: linear|cos|const}, every
                                # combined-fit lr x a factor k -> 1 over combined.steps (set combined.steps lower with it);
                                # recorded in combined.npz's fingerprint
