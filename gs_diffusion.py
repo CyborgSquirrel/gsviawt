@@ -2427,11 +2427,15 @@ class GSDiffusionModel(nn.Module):
     return out
 
   def inputs(self, batch, device):
-    """(image, hit mask, per-volume seeds, floor context, geometry descriptors): the noise of a sample is a function of its volume
-    (see eval_noise); the descriptors geo_inputs' (None without diffusion.geo_desc)."""
+    """(image, hit mask, per-volume seeds, floor context): the noise of a sample is a function of its volume (see eval_noise).
+    (diffusion.geo_desc's descriptors: geo_inputs, a separate call, so every 4-tuple caller stays as it was.)"""
     seeds = [self.eval_seed + int(v) for v in batch["source_view"]]
-    hit = batch["source"]["hit"].to(device)
-    return batch["image"].to(device), hit, seeds, self.floor_context(batch, device), self.geo_inputs(batch, device, hit=hit)
+    return batch["image"].to(device), batch["source"]["hit"].to(device), seeds, self.floor_context(batch, device)
+
+  def full_inputs(self, batch, device):
+    """inputs() + (geo_inputs(),) when diffusion.geo_desc is on (forward's 5-tuple), else inputs() itself."""
+    inp = self.inputs(batch, device)
+    return inp + (self.geo_inputs(batch, device, hit=inp[1]),) if self.geo_desc else inp
 
   def geo_inputs(self, batch, device, hit=None):
     """diffusion.geo_desc: the tokens' geometry descriptors (B, L, P, GEO_DIM) float32 (geo_desc.descriptor) from the batch's source
@@ -3046,7 +3050,7 @@ class GSDiffusionModel(nn.Module):
                      opacity_form=self.opacity_form, opacity_eps=self.opacity_eps)
 
   def forward(self, inputs):
-    """inputs: inputs()'s (image, hit, seeds, floor, geo) (a 4-tuple: geo None)."""
+    """inputs: inputs()'s (image, hit, seeds, floor), or full_inputs()' with the geometry descriptors as a fifth element."""
     image, hit, seeds, floor = inputs[:4]
     geo = inputs[4] if len(inputs) > 4 else None
     if geo is None:

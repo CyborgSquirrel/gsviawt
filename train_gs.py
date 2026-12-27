@@ -437,6 +437,16 @@ class GSModel(nn.Module):
     return self.head(features)
 
 
+def model_inputs(model, batch, device):
+  """What model.forward takes: a diffusion model's full_inputs (diffusion.geo_desc's descriptors included), else inputs()."""
+  return model.full_inputs(batch, device) if hasattr(model, "full_inputs") else model.inputs(batch, device)
+
+
+def geo_inputs(model, batch, device, hit):
+  """diffusion.geo_desc's descriptors of the batch (GSDiffusionModel.geo_inputs), or None (off, or a model without them)."""
+  return model.geo_inputs(batch, device, hit=hit) if hasattr(model, "geo_inputs") else None
+
+
 def _check_grid(gauss, xyz_cam):
   """The head's pixel grid must be exactly the depth-peel grid -- everything
   downstream indexes gauss and xyz_cam/hit pixel-for-pixel."""
@@ -466,7 +476,7 @@ def model_forward(
   B = batch["batch_size"]
 
   out = {}
-  out["gauss"] = model(model.inputs(batch, device)) if gauss is None else gauss
+  out["gauss"] = model(model_inputs(model, batch, device)) if gauss is None else gauss
   _check_grid(out["gauss"], batch["source"]["xyz_cam"])
 
   # render 3DGS if necessary
@@ -1194,7 +1204,8 @@ class GSLightningModule(pl.LightningModule):
   def _diffusion_losses(self, batch, seeded=False):
     """(loss, parts, counts, x0_hat, t); seeded: the timesteps and noise of each volume are a function of the volume (validation).
     diffusion.corrector: a sixth element, the corrector's loss dict (GSDiffusionModel.training_loss(corrector=True))."""
-    image, hit, seeds, _, geo = self.model.inputs(batch, self.device)
+    image, hit, seeds, _ = self.model.inputs(batch, self.device)
+    geo = geo_inputs(self.model, batch, self.device, hit)   # diffusion.geo_desc (off: None)
     x0_in = batch.get("x0_input_raw")   # augment.slot_shuffle_target canonical (training items only): the shuffled grid, noised
     corr = {"corrector": True} if getattr(self.model, "has_corrector", False) else {}
     corr.update(dead_kw(self.cfg, batch, self.device))
@@ -1379,7 +1390,8 @@ class GSLightningModule(pl.LightningModule):
     k = min(int(p.volumes) - sum(int(r["n"]) for r in rows), int(batch["batch_size"]))
     if k <= 0:
       return
-    image, hit, seeds, _, geo = self.model.inputs(batch, self.device)
+    image, hit, seeds, _ = self.model.inputs(batch, self.device)
+    geo = geo_inputs(self.model, batch, self.device, hit)
     vals = self.model.xt_probe(image[:k], hit[:k], batch["x0_raw"][:k], seeds[:k], [float(t) for t in p.ts], float(p.gain_delta),
                                **({} if geo is None else {"geo": geo[:k]}))
     rows.append({"n": k, "vals": vals})
@@ -1441,7 +1453,8 @@ class GSLightningModule(pl.LightningModule):
     t (t = 1: the 1-step sample, the x0 prediction from pure noise). One forward and one render for the whole batch."""
     B = batch["batch_size"]
     tv = torch.tensor([self._pop_val_t(stage) for _ in range(B)], device=self.device)   # (B,)
-    image, hit, seeds, floor, geo = self.model.inputs(batch, self.device)
+    image, hit, seeds, floor = self.model.inputs(batch, self.device)
+    geo = geo_inputs(self.model, batch, self.device, hit)
     L = hit.shape[1]
     x0_hat = self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds, return_pred=True,
                                       t=tv[:, None].expand(B, L), **dead_kw(self.cfg, batch, self.device),
@@ -1640,7 +1653,7 @@ class GSLightningModule(pl.LightningModule):
     batch = collate_with_batch_size([item])
     device = self.device
     with set_mode(self.model, "eval"), torch.no_grad():
-      gauss = self.model(self.model.inputs(batch, device))
+      gauss = self.model(model_inputs(self.model, batch, device))
       flat = next(flatten_gaussians(
         batch["batch_size"], gauss,
         batch["source"]["xyz_cam"].to(device), batch["source"]["hit"].to(device),

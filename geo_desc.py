@@ -246,10 +246,14 @@ def head_features(head, geo, pack=None):
   return pack.scatter(head.geo_net(pack.gather(geo.pts), pack.gather(geo.extras)))
 
 
+Z_CLAMP = 5.0   # the z-scores' range: the data check's 99.9th percentiles of |z| are <= 8 (scattering, extent), the maxima 13
+
+
 def normalize_descriptor(raw, mean, std):
-  """raw (..., GEO_DIM) -> z-scored with (mean, std) (GEO_DIM,) each; `valid` kept as is; a degenerate token's shape features 0."""
+  """raw (..., GEO_DIM) -> z-scored with (mean, std) (GEO_DIM,) each, clamped to +-Z_CLAMP (the long tails of scattering /
+  curvature / extent: tokens across a depth edge); `valid` kept as is; a degenerate token's shape features 0."""
   mean, std = torch.as_tensor(mean, dtype=raw.dtype, device=raw.device), torch.as_tensor(std, dtype=raw.dtype, device=raw.device)
-  z = (raw - mean) / std
+  z = ((raw - mean) / std).clamp(-Z_CLAMP, Z_CLAMP)
   valid = raw[..., GEO_DIM - 1:] > 0.5
   shape = torch.zeros(GEO_DIM, dtype=torch.bool, device=raw.device)
   shape[:N_SHAPE] = True

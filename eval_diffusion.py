@@ -506,7 +506,8 @@ def main(cfg):
             if gt_depth.shape[-2:] != gt.shape[-2:]:
               gt_depth = None                                # the depth peel is at another resolution than the images
             angle = view_angles(batch, views)
-            image, hit, _, floor, geo = model.inputs(batch, device)
+            image, hit, _, floor = model.inputs(batch, device)
+            geo = model.geo_inputs(batch, device, hit=hit)
             g1 = {} if geo is None else {"geo": geo}                          # diffusion.geo_desc (off: the calls as before)
             gK = {} if geo is None else {"geo": geo.expand(K, *geo.shape[1:])}
             project = None

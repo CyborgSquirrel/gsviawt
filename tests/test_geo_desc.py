@@ -410,14 +410,14 @@ def test_model_off_is_bit_identical(split):
     m = gd.GSDiffusionModel(model_cfg(token_drop="empty", **extra, **gk), stats())
     randomize_(m.head)
     batch = batch_of()
-    image, hit, seeds, floor, geo = m.inputs(batch, "cpu")
-    assert geo is None
+    image, hit, seeds, floor = m.inputs(batch, "cpu")
+    assert m.geo_inputs(batch, "cpu") is None and len(m.full_inputs(batch, "cpu")) == 4
     x0_raw = torch.randn(4, gd.CHANNELS, L, H, H, generator=torch.Generator().manual_seed(2))
     torch.manual_seed(1)
     loss = m.training_loss(image, hit, x0_raw)[0]
     loss.backward()
     out.append((m.state_dict(), loss.detach(), [p.grad.clone() for p in m.head.parameters()],
-                m.sample(image, hit, seeds=seeds, steps=2), m(m.inputs(batch, "cpu"))))
+                m.sample(image, hit, seeds=seeds, steps=2), m(m.full_inputs(batch, "cpu"))))
   torch.set_num_threads(threads)
   (s0, l0, g0, x0, f0), (s1, l1, g1, x1, f1) = out
   assert set(s0) == set(s1) and all(torch.equal(v, s1[k]) for k, v in s0.items())
@@ -435,7 +435,8 @@ def test_model_passes_geo_everywhere(split, source):
   m = gd.GSDiffusionModel(model_cfg(token_drop="empty", geo_desc={**GEO, "source": source}, **extra), stats())
   randomize_(m.head, geo_q=True)
   batch = batch_of()
-  image, hit, seeds, floor, geo = m.inputs(batch, "cpu")
+  image, hit, seeds, floor = m.inputs(batch, "cpu")
+  geo = m.geo_inputs(batch, "cpu")
   xyz, _, K = scene()
   assert torch.equal(geo, gdesc.descriptor(xyz, hit, K, PS, source, 3))
   seen = []
@@ -455,7 +456,7 @@ def test_model_passes_geo_everywhere(split, source):
     m.sample_staged(image, hit, [[0], [1, 2, 3, 4, 5]], seeds=seeds, steps=2, geo=geo)
   m.xt_probe(image, hit, x0_raw, seeds=seeds, ts=[0.5], geo=geo)
   m.predict_x0(image, hit, torch.randn(4, L, gd.CHANNELS, H, H), torch.rand(4, L), geo=geo)
-  m(m.inputs(batch, "cpu"))
+  m(m.full_inputs(batch, "cpu"))
   del m.head.forward
   assert seen and all(s is not None for s in seen)
   with pytest.raises(ValueError, match="geo"):
@@ -638,7 +639,8 @@ def test_pointnet_model_embeds_once_per_sample(split):
   m = gd.GSDiffusionModel(model_cfg(token_drop="empty", geo_desc=PN, **extra), stats())
   randomize_(m.head, geo_q=True)
   batch = batch_of()
-  image, hit, seeds, floor, geo = m.inputs(batch, "cpu")
+  image, hit, seeds, floor = m.inputs(batch, "cpu")
+  geo = m.geo_inputs(batch, "cpu")
   assert isinstance(geo, gdesc.GeoPoints) and geo.shape == (4, L, P, 5)
   calls = []
   real = m.head.geo_net.forward
@@ -650,6 +652,25 @@ def test_pointnet_model_embeds_once_per_sample(split):
   loss.backward()
   assert len(calls) == 3 and m.head.geo_net.mlp[0].weight.grad is not None
   m.xt_probe(image, hit, torch.randn(4, gd.CHANNELS, L, H, H), seeds=seeds, ts=[0.5], geo=geo)
-  m(m.inputs(batch, "cpu"))
+  m(m.full_inputs(batch, "cpu"))
   g = geo[:1].expand(3, *geo.shape[1:])                                          # (train_gs's / eval_diffusion's slicing)
   assert g.pts.shape[0] == 3 and torch.equal(g.pts[2], geo.pts[0])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA: the bf16 varlen (flash) kernel")
+@pytest.mark.parametrize("kind", ["hand", "pointnet"])
+@pytest.mark.parametrize("kw", [LAYOUTS[0], LAYOUTS[3]], ids=["joint", "merged"])
+def test_varlen_bf16_split(kind, kw):
+  torch.manual_seed(0)
+  geo = gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw, geo_desc={**GEO, "kind": kind})
+  randomize_(geo, seed=5, geo_q=True)
+  geo = geo.cuda().eval()
+  feats, x_net, t = (z.cuda() for z in inputs(None, 4))
+  xyz, hit, K = (z.cuda() for z in scene())
+  g = gdesc.descriptor(xyz, hit, K, PS, "hits", 3, kind)
+  pack = gd.PackIndex(gd.token_keep(hit, PS, "empty"))
+  with torch.no_grad():
+    ref = geo(feats, x_net, t, pack, geo=g)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+      out = geo(feats, x_net, t, pack, geo=g)
+  assert rel(out.float(), ref) < 3e-2
