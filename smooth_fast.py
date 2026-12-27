@@ -172,6 +172,145 @@ def penalty_b(bt, s, delta, weights, cull, log_floor=LOG_FLOOR):
   return tot, {g: parts[:, i] for i, g in enumerate(GROUPS) if weights.get(g)}
 
 
+# ------------------------------------------------------- anchored fit: batched pair tables (fit_batched batch.fast_penalty)
+# anchored_3dgs.SmoothPenalty's per-view geometry (smooth_finetune.Geo: R, foot, depth-peel anchor, kept pairs I, J) as device
+# tables, so the penalty of B meshes / grids per step is ONE compiled call with no host sync (the reference: one
+# smooth_finetune.penalty per mesh / view, ~370 kernels and 2 syncs each). The pair topology is fixed (no densification), so the
+# tables are built once: per group of meshes (combined fit, every view of every mesh; the step's views gathered on the device by
+# the drawn subset-view index) or per fine-tune batch. Padding rows: foot 1, anchor 0 (finite features); padding pairs weight 0;
+# a padding row is never in a pair, so its penalty gradient is exactly 0.
+
+def fast_capable(sp):
+  """an anchored_3dgs.SmoothPenalty whose geos have fixed pairs (gate peel / none), i.e. the tables apply"""
+  return all(getattr(g, "gate", "peel") != "dist3d" for g in sp.geos)
+
+
+def _consts(sp, dev):
+  return _inv_s(sp.s, dev), _w3(sp.weights, dev), float(sp.delta), float(sp.cull)
+
+
+def _same_cfg(sps):
+  c0 = sps[0]
+  for sp in sps[1:]:
+    if (sp.delta, sp.cull, sp.weights) != (c0.delta, c0.cull, c0.weights) or any(
+        not torch.equal(sp.s[g], c0.s[g]) for g in GROUPS):
+      raise ValueError("fast penalty tables: every batched SmoothPenalty must have the same delta / cull / weights / std")
+
+
+class CombinedTables:
+  """The combined fit's tables of B meshes: sps[b] = mesh b's SmoothPenalty (None: no penalty on that mesh), Smax = the padded
+  subset size of the group (rows of mesh b's subset = b*Smax + slot). __call__(opac, quats, scales, means, sv) with the step's
+  padded RAW subset (B, Smax, ...) (means = anchor pos + offset) and sv (B,) the drawn subset views (device) -> (lam_sv x
+  penalty (B,), parts (B, 3) detached, unweighted), == per mesh SmoothPenalty.term(..., factor 1) on its unpadded rows."""
+
+  def __init__(self, sps, Smax, dev):
+    live = [sp for sp in sps if sp is not None]
+    if not live:
+      raise ValueError("CombinedTables: no SmoothPenalty")
+    _same_cfg(live)
+    self.B, self.Smax = len(sps), int(Smax)
+    Vmax = max(len(sp.geos) for sp in live)
+    foot, anch, pI, pJ = [], [], [], []
+    rbase = torch.zeros(self.B, Vmax, dtype=torch.int64)
+    rcnt = torch.zeros(self.B, Vmax, dtype=torch.int64)
+    pbase = torch.zeros(self.B, Vmax, dtype=torch.int64)
+    pcnt = torch.zeros(self.B, Vmax, dtype=torch.int64)
+    R = torch.eye(3).repeat(self.B, Vmax, 1, 1)
+    lam = torch.zeros(self.B, Vmax)
+    r0 = p0 = 0
+    for b, sp in enumerate(sps):
+      if sp is None:
+        continue
+      for v, g in enumerate(sp.geos):
+        n, P = int(g.foot.numel()), int(g.I.numel())
+        if n > self.Smax:
+          raise ValueError(f"CombinedTables: mesh {b} view {v} has {n} slots > Smax {self.Smax}")
+        foot.append(g.foot.float()); anch.append(g.anchor.float())
+        pI.append((g.I + b * self.Smax).to(torch.int32)); pJ.append((g.J + b * self.Smax).to(torch.int32))
+        rbase[b, v], rcnt[b, v], pbase[b, v], pcnt[b, v] = r0, n, p0, P
+        R[b, v] = g.R.float().cpu()
+        lam[b, v] = float(sp.lams[v])
+        r0 += n; p0 += P
+    self.dummy = r0                                              # the padding row (foot 1, anchor 0)
+    self.foot = torch.cat(foot + [torch.ones(1, device=dev)]).contiguous()
+    self.logfoot = torch.log(self.foot)
+    self.anchor = torch.cat(anch + [torch.zeros(1, 3, device=dev)]).contiguous()
+    self.pI = torch.cat(pI + [torch.zeros(1, dtype=torch.int32, device=dev)]).contiguous()   # (+1: never empty)
+    self.pJ = torch.cat(pJ + [torch.zeros(1, dtype=torch.int32, device=dev)]).contiguous()
+    self.Pmax = max(int(pcnt.max()), 1)
+    self.rbase, self.rcnt, self.pbase, self.pcnt = (t.to(dev) for t in (rbase, rcnt, pbase, pcnt))
+    self.R, self.lam = R.to(dev).contiguous(), lam.to(dev)
+    self.inv_np = 1.0 / pcnt.clamp(min=1).to(dev, torch.float32)
+    self.ar_S = torch.arange(self.Smax, device=dev)
+    self.ar_P = torch.arange(self.Pmax, device=dev)
+    self.ar_B = torch.arange(self.B, device=dev)
+    self.inv_s, self.w3, self.delta, self.cull = _consts(live[0], dev)
+
+  def __call__(self, opac, quats, scales, means, sv):
+    return _combined_penalty_c(opac, quats, scales, means, sv, self.ar_B, self.ar_S, self.ar_P, self.rbase, self.rcnt,
+                               self.pbase, self.pcnt, self.foot, self.logfoot, self.anchor, self.pI, self.pJ, self.R, self.lam,
+                               self.inv_np, self.inv_s, self.w3, self.dummy, self.delta, self.cull)
+
+
+def _combined_penalty(opac, quats, scales, means, sv, ar_B, ar_S, ar_P, rbase, rcnt, pbase, pcnt, foot_all, logfoot_all,
+                      anchor_all, pI_all, pJ_all, R_all, lam_all, inv_np_all, inv_s, w3, dummy: int, delta: float, cull: float):
+  B, S = opac.shape
+  rb, rc = rbase[ar_B, sv], rcnt[ar_B, sv]
+  gi = torch.where(ar_S[None] < rc[:, None], rb[:, None] + ar_S[None], dummy)       # (B, Smax) rows of the tables
+  foot, logfoot, anchor = foot_all[gi], logfoot_all[gi], anchor_all[gi]
+  pb, pc = pbase[ar_B, sv], pcnt[ar_B, sv]
+  pm = ar_P[None] < pc[:, None]
+  pidx = torch.where(pm, pb[:, None] + ar_P[None], 0)
+  I, J = pI_all[pidx].long(), pJ_all[pidx].long()
+  tot, parts = _pair_penalty(opac, quats, scales, means - anchor, R_all[ar_B, sv], logfoot, foot, inv_s, I, J,
+                             pm.to(opac.dtype), inv_np_all[ar_B, sv], w3, delta, cull)
+  return tot * lam_all[ar_B, sv], parts.detach()
+
+
+_combined_penalty_c = _maybe_compile(_combined_penalty, dynamic=True)
+
+
+class FinetuneTables:
+  """A fine-tune batch's tables: sp = the mesh's SmoothPenalty, views_j[b] = grid b's training-view index, Nmax = the padded
+  grid size (rows of grid b = b*Nmax + slot). __call__(opac, quats, scales, means) with the batch's RAW (B, Nmax, ...) params
+  (means = means_original + offset) -> (lam_j x penalty (B,), parts (B, 3) detached), == SmoothPenalty.term per grid."""
+
+  def __init__(self, sp, views_j, Nmax, dev):
+    self.B, self.Nmax = len(views_j), int(Nmax)
+    geos = [sp.geos[j] for j in views_j]
+    self.foot = torch.ones(self.B, self.Nmax, device=dev)
+    self.anchor = torch.zeros(self.B, self.Nmax, 3, device=dev)
+    Pmax = max(max(int(g.I.numel()) for g in geos), 1)
+    self.I = torch.zeros(self.B, Pmax, dtype=torch.int64, device=dev)
+    self.J = torch.zeros(self.B, Pmax, dtype=torch.int64, device=dev)
+    self.pw = torch.zeros(self.B, Pmax, device=dev)
+    for b, g in enumerate(geos):
+      n, P = int(g.foot.numel()), int(g.I.numel())
+      self.foot[b, :n] = g.foot.float()
+      self.anchor[b, :n] = g.anchor.float()
+      self.I[b, :P] = g.I + b * self.Nmax
+      self.J[b, :P] = g.J + b * self.Nmax
+      self.pw[b, :P] = 1.0
+    self.logfoot = torch.log(self.foot)
+    self.R = torch.stack([g.R.float() for g in geos]).contiguous()
+    self.inv_np = torch.tensor([1.0 / max(int(g.I.numel()), 1) for g in geos], device=dev)
+    self.lam = torch.tensor([float(sp.lams[j]) for j in views_j], device=dev)
+    self.inv_s, self.w3, self.delta, self.cull = _consts(sp, dev)
+
+  def __call__(self, opac, quats, scales, means):
+    return _finetune_penalty_c(opac, quats, scales, means, self.anchor, self.R, self.logfoot, self.foot, self.inv_s, self.I,
+                               self.J, self.pw, self.inv_np, self.w3, self.lam, self.delta, self.cull)
+
+
+def _finetune_penalty(opac, quats, scales, means, anchor, R, logfoot, foot, inv_s, I, J, pw, inv_np, w3, lam, delta: float,
+                      cull: float):
+  tot, parts = _pair_penalty(opac, quats, scales, means - anchor, R, logfoot, foot, inv_s, I, J, pw, inv_np, w3, delta, cull)
+  return tot * lam, parts.detach()
+
+
+_finetune_penalty_c = _maybe_compile(_finetune_penalty, dynamic=True)
+
+
 # ------------------------------------------------------------------------------------------------------------- photometric
 
 def gaussian_1d(size=11, sigma=1.5, device="cpu"):
