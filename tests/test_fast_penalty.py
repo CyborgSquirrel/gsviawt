@@ -132,6 +132,11 @@ def test_combined_tables_equal_per_mesh_term(tmp_path, weights):
     if sp is not None:
       sp.log.clear()
   tab = smooth_fast.CombinedTables(sps, Smax, CPU)
+  # the geos now view into the tables (int32 pairs): the reference term on them is unchanged
+  for b in (0, 2):
+    again = _ref(sps[b], raws[b], sv[b], "combined")
+    assert torch.equal(again[0], refs[b][0]) and all(torch.equal(again[1][k], refs[b][1][k]) for k in KEYS)
+    assert sps[b].geos[sv[b]].I.data_ptr() >= tab.pI.data_ptr()
   P = _pad(raws, Smax)
   t, parts = tab(P["opacities"], P["quats"], P["scales"], P["means"], torch.tensor(sv))
   _check(t, parts, P, raws, refs, sps, meshes)
