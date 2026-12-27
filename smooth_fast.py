@@ -199,7 +199,7 @@ def _same_cfg(sps):
 
 class CombinedTables:
   """The combined fit's tables of B meshes: sps[b] = mesh b's SmoothPenalty (None: no penalty on that mesh), Smax = the padded
-  subset size of the group (rows of mesh b's subset = b*Smax + slot). __call__(opac, quats, scales, means, sv) with the step's
+  subset size of the group (rows of mesh b's subset = b*Smax + slot). Re-points the SmoothPenalties' geos into the tables. __call__(opac, quats, scales, means, sv) with the step's
   padded RAW subset (B, Smax, ...) (means = anchor pos + offset) and sv (B,) the drawn subset views (device) -> (lam_sv x
   penalty (B,), parts (B, 3) detached, unweighted), == per mesh SmoothPenalty.term(..., factor 1) on its unpadded rows."""
 
@@ -226,7 +226,7 @@ class CombinedTables:
         if n > self.Smax:
           raise ValueError(f"CombinedTables: mesh {b} view {v} has {n} slots > Smax {self.Smax}")
         foot.append(g.foot.float()); anch.append(g.anchor.float())
-        pI.append((g.I + b * self.Smax).to(torch.int32)); pJ.append((g.J + b * self.Smax).to(torch.int32))
+        pI.append(g.I.to(torch.int32)); pJ.append(g.J.to(torch.int32))
         rbase[b, v], rcnt[b, v], pbase[b, v], pcnt[b, v] = r0, n, p0, P
         R[b, v] = g.R.float().cpu()
         lam[b, v] = float(sp.lams[v])
@@ -245,6 +245,16 @@ class CombinedTables:
     self.ar_P = torch.arange(self.Pmax, device=dev)
     self.ar_B = torch.arange(self.B, device=dev)
     self.inv_s, self.w3, self.delta, self.cull = _consts(live[0], dev)
+    # the geos now point INTO the tables (views; pairs int32), so the per-view copies are freed: the batched path holds each
+    # view's rows / pairs once (pairs at half the reference's int64 bytes). Their values are unchanged (smooth_finetune.penalty
+    # and FinetuneTables read them as before).
+    for b, sp in enumerate(sps):
+      if sp is None:
+        continue
+      for v, g in enumerate(sp.geos):
+        r, n, p, P = (int(x) for x in (rbase[b, v], rcnt[b, v], pbase[b, v], pcnt[b, v]))
+        g.foot, g.anchor = self.foot[r:r + n], self.anchor[r:r + n]
+        g.I, g.J = self.pI[p:p + P], self.pJ[p:p + P]
 
   def __call__(self, opac, quats, scales, means, sv):
     return _combined_penalty_c(opac, quats, scales, means, sv, self.ar_B, self.ar_S, self.ar_P, self.rbase, self.rcnt,
@@ -261,7 +271,8 @@ def _combined_penalty(opac, quats, scales, means, sv, ar_B, ar_S, ar_P, rbase, r
   pb, pc = pbase[ar_B, sv], pcnt[ar_B, sv]
   pm = ar_P[None] < pc[:, None]
   pidx = torch.where(pm, pb[:, None] + ar_P[None], 0)
-  I, J = pI_all[pidx].long(), pJ_all[pidx].long()
+  off = (ar_B * S)[:, None]                                  # local slot -> row of the flattened (B * Smax) batch
+  I, J = pI_all[pidx].long() + off, pJ_all[pidx].long() + off
   tot, parts = _pair_penalty(opac, quats, scales, means - anchor, R_all[ar_B, sv], logfoot, foot, inv_s, I, J,
                              pm.to(opac.dtype), inv_np_all[ar_B, sv], w3, delta, cull)
   return tot * lam_all[ar_B, sv], parts.detach()
@@ -288,8 +299,8 @@ class FinetuneTables:
       n, P = int(g.foot.numel()), int(g.I.numel())
       self.foot[b, :n] = g.foot.float()
       self.anchor[b, :n] = g.anchor.float()
-      self.I[b, :P] = g.I + b * self.Nmax
-      self.J[b, :P] = g.J + b * self.Nmax
+      self.I[b, :P] = g.I.long() + b * self.Nmax
+      self.J[b, :P] = g.J.long() + b * self.Nmax
       self.pw[b, :P] = 1.0
     self.logfoot = torch.log(self.foot)
     self.R = torch.stack([g.R.float() for g in geos]).contiguous()
