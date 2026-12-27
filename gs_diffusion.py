@@ -53,6 +53,7 @@ import grid_io
 import gs_fill
 import gs_pointdrop
 import gs_rotfix
+import geo_desc as geo_desc_mod
 from grid_io import Grid, grid_shape, load_grid, read_grid  # noqa: F401  (load_grid: the dense dict, for the callers that want it)
 from util import register_eval_resolver
 
@@ -1131,17 +1132,54 @@ class PackIndex:
     return out.reshape(self.B, self.L, self.P, *rows.shape[1:])
 
 
-def segment_attention(q, k, v, cu, max_len):
+def segment_attention(q, k, v, cu, max_len, scale=None):
   """q, k, v (T, H, hd) -> (T, H, hd): softmax attention within the segments cu (int32 cumulative lengths). Under CUDA autocast
   (bf16 / fp16) torch's varlen flash kernel, at the autocast dtype (as SDPA's dense path under autocast); otherwise (fp32, CPU)
-  SDPA per segment."""
+  SDPA per segment. scale: the softmax scale (None: the kernels' default, hd ** -0.5; diffusion.geo_desc passes the unaugmented
+  head dim's)."""
+  kw = {} if scale is None else {"scale": scale}
   if q.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16):
     from torch.nn.attention.varlen import varlen_attn
     dt = torch.get_autocast_dtype("cuda")
-    return varlen_attn(q.to(dt).contiguous(), k.to(dt).contiguous(), v.to(dt).contiguous(), cu, cu, max_len, max_len)
+    return varlen_attn(q.to(dt).contiguous(), k.to(dt).contiguous(), v.to(dt).contiguous(), cu, cu, max_len, max_len, **kw)
   bounds = cu.tolist()
-  return torch.cat([F.scaled_dot_product_attention(q[a:e].transpose(0, 1), k[a:e].transpose(0, 1), v[a:e].transpose(0, 1))
+  return torch.cat([F.scaled_dot_product_attention(q[a:e].transpose(0, 1), k[a:e].transpose(0, 1), v[a:e].transpose(0, 1), **kw)
                     .transpose(0, 1) for a, e in zip(bounds[:-1], bounds[1:])])
+
+
+def geo_augment(q, k, v, qg, kg):
+  """diffusion.geo_desc: q, k (..., heads, hd) -> [q, qg], [k, kg] (the geometry channels appended AFTER RoPE and the QK-norm: not
+  rotated, not normalized), zero-padded to a head dim that is a multiple of 8 (the flash kernels'), v zero-padded to the same
+  (flash needs one head dim for q, k, v; the attention's output is sliced back to hd by the caller). Returns (q', k', v', hd)."""
+  hd = q.shape[-1]
+  q, k = torch.cat([q, qg.to(q.dtype)], dim=-1), torch.cat([k, kg.to(k.dtype)], dim=-1)
+  pad = -q.shape[-1] % 8
+  if pad:
+    q, k = F.pad(q, (0, pad)), F.pad(k, (0, pad))
+  return q, k, F.pad(v, (0, q.shape[-1] - hd)), hd
+
+
+class GeoProj(nn.Module):
+  """diffusion.geo_desc's per-block maps of a token's descriptor g (..., G) to `dim` extra q / k channels per head, for the first
+  `heads` of the block's num_heads heads (the others' channels 0): q-side Linear(G, heads dim) with bias, ZERO-initialized; k-side
+  Linear(G, heads dim) without bias, nn.Linear's default (small random) init. At init the extra score q_g . k_g is 0 for every
+  pair (the baseline's attention), and its gradient into the q side is not (both zero would give none). The q-side bias lets a
+  query prefer keys of some descriptor everywhere; a k-side bias would only shift a query's row (softmax-invariant)."""
+
+  def __init__(self, geo_dim, num_heads, dim, heads):
+    super().__init__()
+    self.num_heads, self.dim, self.heads = num_heads, dim, min(num_heads, heads)
+    self.q = nn.Linear(geo_dim, self.heads * dim)
+    self.k = nn.Linear(geo_dim, self.heads * dim, bias=False)
+    nn.init.zeros_(self.q.weight)
+    nn.init.zeros_(self.q.bias)
+
+  def forward(self, g):
+    """g (..., G) -> (qg, kg), each (..., num_heads, dim)."""
+    qg, kg = (p(g.float()).reshape(*g.shape[:-1], self.heads, self.dim) for p in (self.q, self.k))
+    if self.heads < self.num_heads:
+      qg, kg = (F.pad(z, (0, 0, 0, self.num_heads - self.heads)) for z in (qg, kg))
+    return qg, kg
 
 
 def sinusoidal_embedding(t, dim=256, theta=10_000.0):
@@ -1179,54 +1217,70 @@ class DiTBlock(AttentionBlock):
     """The block's (q, k[, v]) terms of the validity embedding mask, or None."""
     return None if mask is None else self.mask_proj(mask)
 
-  def _attend_normed(self, h, cos, sin, add=None):
-    """Like AttentionBlock._attend, with the (modulated) normalization already applied."""
+  def _attend_normed(self, h, cos, sin, add=None, geo=None):
+    """Like AttentionBlock._attend, with the (modulated) normalization already applied. geo: the tokens' descriptors (n, s, G)
+    (diffusion.geo_desc: this block's geo_proj appends their channels to q / k after RoPE) or None."""
     n, s, d = h.shape
     q, k, v = self._qkv(h, add)
     if cos is not None:
       q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
-    out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+    if geo is None:
+      out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+    else:
+      q, k, v, hd = geo_augment(q, k, v, *self.geo_proj(geo))
+      out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=hd ** -0.5)[..., :hd]
     return self.proj(out.transpose(1, 2).reshape(n, s, d))
 
-  def _attend_short(self, h, add=None):
+  def _attend_short(self, h, add=None, geo=None):
     """Attention over sequences of a handful of tokens (the L layers of a pixel): an explicit softmax(q k^T) v. The fused kernels are
     built for long sequences: flash pads to 128 and its backward asks 9.3 GiB of scratch at batch 4 with 59 heads, this needs ~2 GiB
     with the gradients and is faster."""
     n, s, d = h.shape
     hd = d // self.num_heads
     q, k, v = self._qkv(h, add)                                                             # (n, s, heads, hd)
+    if geo is not None:   # (the explicit softmax: no padding needed, the scale stays hd's)
+      qg, kg = self.geo_proj(geo)
+      q, k = torch.cat([q, qg.to(q.dtype)], -1), torch.cat([k, kg.to(k.dtype)], -1)
     att = torch.einsum("nshd,nthd->nhst", q, k) * hd ** -0.5
     out = torch.einsum("nhst,nthd->nshd", att.softmax(-1).to(v.dtype), v)
     return self.proj(out.reshape(n, s, d))
 
-  def _mix(self, h, cos, sin, b, l, p, d, add=None):
-    """add: the mask terms (B, L, P, n * D) or None, reshaped as h is for each attention pattern."""
+  def _mix(self, h, cos, sin, b, l, p, d, add=None, geo=None):
+    """add: the mask terms (B, L, P, n * D) or None, reshaped as h is for each attention pattern; geo (B, L, P, G) or None, alike."""
     if self.mode == "frame":
       a = None if add is None else add.reshape(b * l, p, -1)
-      return self._attend_normed(h.reshape(b * l, p, d), cos, sin, a).reshape(b, l, p, d)
+      g = None if geo is None else geo.reshape(b * l, p, -1)
+      return self._attend_normed(h.reshape(b * l, p, d), cos, sin, a, g).reshape(b, l, p, d)
     if self.mode == "ray":
       a = None if add is None else add.transpose(1, 2).reshape(b * p, l, -1)
-      return self._attend_short(h.transpose(1, 2).reshape(b * p, l, d), a).reshape(b, p, l, d).transpose(1, 2)
+      g = None if geo is None else geo.transpose(1, 2).reshape(b * p, l, -1)
+      return self._attend_short(h.transpose(1, 2).reshape(b * p, l, d), a, g).reshape(b, p, l, d).transpose(1, 2)
     a = None if add is None else add.reshape(b, l * p, -1)
-    return self._attend_normed(h.reshape(b, l * p, d), cos.repeat(l, 1), sin.repeat(l, 1), a).reshape(b, l, p, d)
+    g = None if geo is None else geo.reshape(b, l * p, -1)
+    return self._attend_normed(h.reshape(b, l * p, d), cos.repeat(l, 1), sin.repeat(l, 1), a, g).reshape(b, l, p, d)
 
-  def forward(self, x, cos, sin, adaln, mask=None):
-    """mask: the validity embedding (B, L, P, dim_m) (diffusion.mask_attn) or None."""
+  def forward(self, x, cos, sin, adaln, mask=None, geo=None):
+    """mask: the validity embedding (B, L, P, dim_m) (diffusion.mask_attn) or None. geo: the tokens' descriptors (B, L, P, G)
+    (diffusion.geo_desc) or None."""
     b, l, p, d = x.shape
     mod = (self.modulation + adaln.float()).unbind(2)                 # six (B, L or 1, D)
     shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = (m[:, :, None, :] for m in mod)
     h = (self.norm1(x).float() * (1 + scale_a) + shift_a).to(x.dtype)
-    x = x + (self.ls1 * self._mix(h, cos, sin, b, l, p, d, self._mask_add(mask)) * gate_a).to(x.dtype)
+    x = x + (self.ls1 * self._mix(h, cos, sin, b, l, p, d, self._mask_add(mask), geo) * gate_a).to(x.dtype)
     h = (self.norm2(x).float() * (1 + scale_m) + shift_m).to(x.dtype)
     return x + (self.ls2 * self.mlp(h) * gate_m).to(x.dtype)
 
-  def _mix_packed(self, h, pack, cos_r, sin_r, add=None):
+  def _mix_packed(self, h, pack, cos_r, sin_r, add=None, geo=None):
     """_mix on packed rows h (T, D): the frame / global blocks attend within the rows' segments (RoPE at each row's own patch
     position), the ray block over each column's kept layers (the explicit softmax, the dropped layers' keys masked). add: the
-    rows' mask terms (T, n * D) or None."""
+    rows' mask terms (T, n * D) or None. geo: the rows' descriptors (T, G) (diffusion.geo_desc) or None."""
     t, d = h.shape
     hd = d // self.num_heads
     q, k, v = self._qkv(h, add)                                                             # (T, heads, hd)
+    if geo is not None:
+      qg, kg = self.geo_proj(geo)                                                           # (T, heads, dim) each
+    if self.mode == "ray" and geo is not None:
+      q, k = torch.cat([q, qg.to(q.dtype)], -1), torch.cat([k, kg.to(k.dtype)], -1)
     if self.mode == "ray":
       idx = pack.ray_table.clamp_min(0)                                                     # (C, L)
       att = torch.einsum("cshd,cthd->chst", q[idx], k[idx]) * hd ** -0.5
@@ -1235,17 +1289,21 @@ class DiTBlock(AttentionBlock):
     else:
       q, k = apply_rope(q, cos_r, sin_r), apply_rope(k, cos_r, sin_r)
       cu, mx = (pack.cu_frame, pack.max_frame) if self.mode == "frame" else (pack.cu_global, pack.max_global)
-      out = segment_attention(q, k, v, cu, mx)
+      if geo is None:
+        out = segment_attention(q, k, v, cu, mx)
+      else:
+        q, k, v, _ = geo_augment(q, k, v, qg, kg)
+        out = segment_attention(q, k, v, cu, mx, scale=hd ** -0.5)[..., :hd]
     return self.proj(out.reshape(t, d))
 
-  def forward_packed(self, x, pack, cos_r, sin_r, adaln, seg, mask=None):
+  def forward_packed(self, x, pack, cos_r, sin_r, adaln, seg, mask=None, geo=None):
     """forward on the packed rows x (T, D) of a PackIndex. adaln (N, 6, D) and seg (T,): row i is modulated by adaln[seg[i]] (the
     frame blocks: N = B * L, one per (sample, layer); ray / global: N = B, the layers' mean). mask: the rows' validity embedding
-    (T, dim_m) or None."""
+    (T, dim_m) or None. geo: the rows' descriptors (T, G) or None."""
     mod = self.modulation + adaln.float()                                                    # (N, 6, D)
     row = lambda i: mod[:, i][seg]                                                           # (T, D), gathered when used
     h = (self.norm1(x).float() * (1 + row(1)) + row(0)).to(x.dtype)
-    x = x + (self.ls1 * self._mix_packed(h, pack, cos_r, sin_r, self._mask_add(mask)) * row(2)).to(x.dtype)
+    x = x + (self.ls1 * self._mix_packed(h, pack, cos_r, sin_r, self._mask_add(mask), geo) * row(2)).to(x.dtype)
     h = (self.norm2(x).float() * (1 + row(4)) + row(3)).to(x.dtype)
     return x + (self.ls2 * self.mlp(h) * row(5)).to(x.dtype)
 
@@ -1300,6 +1358,18 @@ class DiTTrunk(nn.Module):
       nn.init.zeros_(block.mask_proj.weight)
       nn.init.zeros_(block.mask_proj.bias)
 
+  def add_geo_desc(self, geo_dim, dim, heads):
+    """diffusion.geo_desc: every block gets its GeoProj `geo_proj` (see there). Called by DiffusionHead after everything else."""
+    for block in self.blocks:
+      block.geo_proj = GeoProj(geo_dim, self.num_heads, dim, self.num_heads if heads == "all" else int(heads))
+
+  @staticmethod
+  def _extra(mask, geo):
+    """The blocks' optional trailing arguments: () with neither (the calls as before), (mask,), or (mask, geo)."""
+    if geo is not None:
+      return (mask, geo)
+    return () if mask is None else (mask,)
+
   def _films(self, num_layers, device, index):
     """Per block: (gamma, beta), each (L, D) put through index (to the tokens' shape), applied before it; None: no FiLM before that
     block (film frame, a non-frame position). frame: ONE indexed pair shared by the frame blocks (the graph exactly as before)."""
@@ -1317,8 +1387,9 @@ class DiTTrunk(nn.Module):
       self._rope[key] = (cos.to(device), sin.to(device))
     return self._rope[key]
 
-  def forward(self, x, adaln, mask=None):
-    """mask: the tokens' validity embedding (B, L, P, dim_m) (diffusion.mask_attn) or None (the trunk exactly as before)."""
+  def forward(self, x, adaln, mask=None, geo=None):
+    """mask: the tokens' validity embedding (B, L, P, dim_m) (diffusion.mask_attn) or None (the trunk exactly as before). geo: the
+    tokens' descriptors (B, L, P, G) (diffusion.geo_desc) or None."""
     _, num_layers, num_patches, _ = x.shape
     grid = int(round(num_patches ** 0.5))
     cos, sin = self._rope_tables(grid, x.device)
@@ -1328,17 +1399,17 @@ class DiTTrunk(nn.Module):
       if gb is not None:
         x = x * (1 + gb[0]) + gb[1]
       a = adaln if cond == "frame" else adaln_mean
-      extra = () if mask is None else (mask,)   # (no mask: the calls as before)
+      extra = self._extra(mask, geo)   # (no mask, no geo: the calls as before)
       if self.checkpoint_activations and torch.is_grad_enabled():
         x = torch.utils.checkpoint.checkpoint(block, x, cos, sin, a, *extra, use_reentrant=False)
       else:
         x = block(x, cos, sin, a, *extra)
     return x
 
-  def forward_packed(self, x, adaln, pack, mask=None):
+  def forward_packed(self, x, adaln, pack, mask=None, geo=None):
     """forward on the kept tokens of `pack` only: x (T, D) packed rows, adaln (B, L, 6, D) -> (T, D). What forward computes for
     them when the dropped tokens are left out of every block (as keys too): the same weights, FiLM, RoPE and AdaLN per token.
-    mask: the rows' validity embedding (T, dim_m) or None."""
+    mask: the rows' validity embedding (T, dim_m) or None. geo: the rows' descriptors (T, G) or None."""
     b, num_layers = adaln.shape[:2]
     cos, sin = self._rope_tables(int(round(pack.P ** 0.5)), x.device)
     cos_r, sin_r = cos[pack.p], sin[pack.p]                           # RoPE at each row's own patch position
@@ -1352,7 +1423,7 @@ class DiTTrunk(nn.Module):
         a, seg = adaln_frame, pack.frame
       else:
         a, seg = adaln_mean, pack.b
-      extra = () if mask is None else (mask,)
+      extra = self._extra(mask, geo)
       if self.checkpoint_activations and torch.is_grad_enabled():
         x = torch.utils.checkpoint.checkpoint(block.forward_packed, x, pack, cos_r, sin_r, a, seg, *extra, use_reentrant=False)
       else:
@@ -1387,7 +1458,7 @@ class DiffusionHead(nn.Module):
   def __init__(self, feature_dim, num_layers, channels=CHANNELS, patch_size=14, dim=None, num_blocks=3, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
                readout="linear", in_proj="shared", in_proj_image_dim=None, attention="frame_ray_global", film="frame",
-               colour_separate=False, mask_attn=None):
+               colour_separate=False, mask_attn=None, geo_desc=None):
     """cond_null (diffusion.cond_dropout.null): what a dropped sample's image tokens become -- zeros (the z-scored features' mean;
     no parameter) | learned (a learned (feature_dim,) vector, zero-initialized: the parameter `null_cond` exists only then).
     readout (diffusion.readout): linear (the zero-initialized output projection `out`) | slice (no output layer: x0_hat IS the
@@ -1404,7 +1475,10 @@ class DiffusionHead(nn.Module):
     Linear(hidden, dim)), and added to every trunk block's q, k (qk) or q, k, v (qkv) through the block's zero-initialized
     mask_proj (DiTBlock): a fresh model computes exactly what one without it does. Built last, on a forked CPU RNG, so the other
     parameters' init (and the random stream after the head) is the one without it; forward then needs `hit`. none: no
-    parameter (old checkpoints load)."""
+    parameter (old checkpoints load).
+    geo_desc (diffusion.geo_desc, geo_desc.normalize_geo_desc's keys; None / disabled: off, no parameter): every trunk block gets a
+    GeoProj (geo_desc.dim extra q / k channels per head from the token's descriptor, after RoPE, outside the QK-norm, values
+    unchanged; zero-initialized q side), built last on a forked CPU RNG; forward then needs `geo` (B, L, P, GEO_DIM)."""
     super().__init__()
     if cond_null not in COND_NULLS:
       raise ValueError(f"cond_null must be one of {COND_NULLS}, got {cond_null!r}")
@@ -1451,6 +1525,13 @@ class DiffusionHead(nn.Module):
       with torch.random.fork_rng(devices=[]):
         self.mask_embed = nn.Sequential(nn.Linear(patch_size ** 2, ma["hidden"]), nn.GELU(), nn.Linear(ma["hidden"], ma["dim"]))
         self.trunk.add_mask_attn(self.mask_attn, ma["dim"])
+    gd = geo_desc_mod.normalize_geo_desc(geo_desc)
+    self.geo_desc = gd["enabled"]
+    if self.geo_desc:
+      with torch.random.fork_rng(devices=[]):
+        if gd["kind"] == "pointnet":   # the learned descriptor (geo_desc.PointNetDesc), shared by every block
+          self.geo_net = geo_desc_mod.PointNetDesc()
+        self.trunk.add_geo_desc(geo_desc_mod.kind_dim(gd["kind"]), gd["dim"], gd["heads"])
 
   def _read(self, h):
     """The trunk's output (..., dim) -> the x0 prediction (..., noise_dim)."""
@@ -1474,13 +1555,16 @@ class DiffusionHead(nn.Module):
       emb = self.time_embed(sinusoidal_embedding(t.reshape(-1) * 1000.0, self.t_embed_channels))
       return self.time_proj(emb).reshape(b, l, 6, self.dim)
 
-  def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None):
-    """pack: a PackIndex (diffusion.token_drop): the trunk and the output projection run on its kept tokens only, and the
+  def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None, geo=None):
+    """geo (B, L, P, GEO_DIM): the tokens' geometry descriptors (diffusion.geo_desc: required; otherwise not accepted).
+    pack: a PackIndex (diffusion.token_drop): the trunk and the output projection run on its kept tokens only, and the
     prediction is 0 at the dropped ones (fully empty patches: nothing reads them). None: every token (the dense path).
     uncond: (B,) bool, the samples whose image condition is replaced by the null (diffusion.cond_dropout): every token of the sample
     (all layers, all patches) gets the null instead of its z-scored, img_token_scale-scaled features; None: no sample (the call
     exactly as before). hit (B, L, H, W): the validity mask, read by mask_attn only (needed then; the null condition keeps it: it
     is not the image)."""
+    if (geo is None) == self.geo_desc:
+      raise ValueError(f"DiffusionHead: geo_desc {'on: needs' if self.geo_desc else 'off: takes no'} geo descriptors (forward's geo)")
     b, l, p, _ = feats.shape
     feats = (feats - feats.mean((1, 2, 3), keepdim=True)) / (feats.var((1, 2, 3), keepdim=True, unbiased=False) + 1e-6).sqrt()
     if uncond is not None:   # after the per-sample z-score and the scale (a null before them would be renormalized), before packing
@@ -1495,9 +1579,12 @@ class DiffusionHead(nn.Module):
         raise ValueError("DiffusionHead: mask_attn needs the hit mask (forward's hit)")
       mask = rearrange(hit.to(device=x_net.device, dtype=torch.float32), "b l (h py) (w px) -> b l (h w) (py px)",
                        py=self.patch_size, px=self.patch_size)
+    if geo is not None:   # (kind pointnet: the learned descriptor of the kept tokens, unless already embedded)
+      geo = geo_desc_mod.head_features(self, geo, pack).to(device=x_net.device, dtype=torch.float32)
     if pack is not None:   # the feature z-scoring above stays over all tokens; everything after it is per token
       feats, patches = pack.gather(feats), pack.gather(patches)
       mask = None if mask is None else pack.gather(mask)
+      geo = None if geo is None else pack.gather(geo)
     if mask is not None:
       mask = self.mask_embed(mask)                                     # (B, L, P | T, mask_attn.dim)
     feats = feats if uncond is not None else feats * self.img_token_scale
@@ -1509,7 +1596,7 @@ class DiffusionHead(nn.Module):
       tokens = self.in_proj(tokens)
     elif self.pad:
       tokens = F.pad(tokens, (0, self.pad))
-    extra = () if mask is None else (mask,)   # (no mask: the trunk's calls as before)
+    extra = DiTTrunk._extra(mask, geo)   # (no mask, no geo: the trunk's calls as before)
     if pack is None:
       out = self._read(self.trunk(tokens, self.adaln(t), *extra))
     else:
@@ -1676,6 +1763,25 @@ class SplitBlock(nn.Module):
     self.ls2 = nn.Parameter(layer_scale_init * torch.ones(k, dim))
     self.modulation = nn.Parameter(torch.randn(k, 6, dim) / dim ** 0.5)
 
+  def add_geo_desc(self, geo_dim, dim, heads):
+    """diffusion.geo_desc: per branch GeoProj's maps, stacked (K, ...): geo_q_w (K, G, heads dim) and geo_q_b zero-initialized,
+    geo_k_w nn.Linear's default init, no bias (see GeoProj). Called last (the other parameters' init unchanged)."""
+    self.geo_dim, self.geo_ch, self.geo_heads = geo_dim, dim, min(self.num_heads, heads)
+    self.geo_q_w = nn.Parameter(torch.zeros(self.k, geo_dim, self.geo_heads * dim))
+    self.geo_q_b = nn.Parameter(torch.zeros(self.k, self.geo_heads * dim))
+    self.geo_k_w = _linear_init(self.k, geo_dim, self.geo_heads * dim, bias=False)
+
+  def geo_qk(self, g):
+    """g (T, G) the rows' descriptors (every branch's row of a patch shares its patch's) -> (qg, kg), each (K, T, heads, dim)."""
+    kk, t = self.k, g.shape[0]
+    gk = g.float()[None].expand(kk, -1, -1)
+    with torch.autocast(device_type=g.device.type, enabled=False):
+      qg = _bmm(gk, self.geo_q_w, self.geo_q_b).reshape(kk, t, self.geo_heads, self.geo_ch)
+      kg = _bmm(gk, self.geo_k_w).reshape(kk, t, self.geo_heads, self.geo_ch)
+    if self.geo_heads < self.num_heads:
+      qg, kg = (F.pad(z, (0, 0, 0, self.num_heads - self.geo_heads)) for z in (qg, kg))
+    return qg, kg
+
   def qkv(self, h, cos_r, sin_r):
     """h (K, T, D) -> q, k, v (K, T, heads, hd): the projection, the QK-norm, RoPE at the rows' patch positions (cos_r (T, hd))."""
     kk, t, d = h.shape
@@ -1683,8 +1789,9 @@ class SplitBlock(nn.Module):
     q, k = _ln(q, self.q_norm_w, self.q_norm_b), _ln(k, self.k_norm_w, self.k_norm_b)
     return apply_rope(q, cos_r, sin_r), apply_rope(k, cos_r, sin_r), v
 
-  def forward(self, x, cos_r, sin_r, adaln, seg, cu, max_len):
-    """x (K, T, D) packed rows (PackIndex order); adaln (K, N, 6, D), seg (T,): row i of branch j is modulated by adaln[j, seg[i]];
+  def forward(self, x, cos_r, sin_r, adaln, seg, cu, max_len, geo=None):
+    """geo (diffusion.geo_desc): the rows' descriptors (T, G), appended to q / k after RoPE (geo_qk, geo_augment), or None.
+    x (K, T, D) packed rows (PackIndex order); adaln (K, N, 6, D), seg (T,): row i of branch j is modulated by adaln[j, seg[i]];
     cu / max_len: the samples' segments of the JOINT row order (K * PackIndex.cu_global): row i of branch j is joint row K i + j,
     so a sample's K * T_b rows are contiguous. attn branch: cu / max_len are the (branch, sample) segments of the BRANCH-MAJOR
     rows (row i of branch j is row j T + i; SplitBranchHead.forward's cu_branch); patch: cu / max_len not read."""
@@ -1693,15 +1800,24 @@ class SplitBlock(nn.Module):
     row = lambda i: mod[:, :, i][:, seg]                                                     # (K, T, D)
     h = (_ln(x, self.norm1_w, self.norm1_b).float() * (1 + row(1)) + row(0)).to(x.dtype)
     q, k, v = self.qkv(h, cos_r, sin_r)
+    hd = d // self.num_heads
+    kw = {}
+    if geo is not None:   # the geometry channels (and v's zero pad), before the joint / flat reshapes: the rows follow
+      if self.attn == "patch":   # (the explicit softmax: no padding)
+        qg, kg = self.geo_qk(geo)
+        q, k = torch.cat([q, qg.to(q.dtype)], -1), torch.cat([k, kg.to(k.dtype)], -1)
+      else:
+        q, k, v, _ = geo_augment(q, k, v, *self.geo_qk(geo))
+        kw = {"scale": hd ** -0.5}
     if self.attn == "joint":
       joint = lambda z: z.transpose(0, 1).reshape(t * kk, *z.shape[2:])                     # (K, T, ...) -> (T K, ...)
-      out = segment_attention(joint(q), joint(k), joint(v), cu, max_len)                     # (T K, heads, hd)
+      out = segment_attention(joint(q), joint(k), joint(v), cu, max_len, **kw)[..., :hd]     # (T K, heads, hd)
       out = out.reshape(t, kk, d).transpose(0, 1)                                            # back to (K, T, D)
     elif self.attn == "branch":
       flat = lambda z: z.reshape(kk * t, *z.shape[2:])                                       # (K, T, ...) -> (K T, ...): no copy
-      out = segment_attention(flat(q), flat(k), flat(v), cu, max_len).reshape(kk, t, d)
+      out = segment_attention(flat(q), flat(k), flat(v), cu, max_len, **kw)[..., :hd].reshape(kk, t, d)
     else:   # patch: K tokens per segment, every one kept (the branches share the kept tokens): no mask
-      att = torch.einsum("kthd,jthd->thkj", q, k) * (d // self.num_heads) ** -0.5
+      att = torch.einsum("kthd,jthd->thkj", q, k) * hd ** -0.5
       out = torch.einsum("thkj,jthd->kthd", att.softmax(-1).to(v.dtype), v).reshape(kk, t, d)
     x = x + (self.ls1[:, None] * _bmm(out.to(h.dtype), self.proj_w, self.proj_b) * row(2)).to(x.dtype)
     h = (_ln(x, self.norm2_w, self.norm2_b).float() * (1 + row(4)) + row(3)).to(x.dtype)
@@ -1737,7 +1853,11 @@ class SplitBranchHead(nn.Module):
 
   def __init__(self, feature_dim, num_layers, patch_size=14, dim=1024, num_blocks=9, image_dim=256, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
-               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None, opacity_in=None):
+               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None, opacity_in=None,
+               geo_desc=None):
+    """geo_desc (diffusion.geo_desc; None / disabled: off, no parameter): every branch block and middle block gets the geometry
+    channels (SplitBlock.add_geo_desc; every branch token of a patch, and its merged / shared middle token, shares the patch's
+    descriptor), built last on a forked CPU RNG; forward then needs `geo`."""
     super().__init__()
     if mid not in SPLIT_MIDS:
       raise ValueError(f"mid must be one of {SPLIT_MIDS}, got {mid!r}")
@@ -1804,6 +1924,15 @@ class SplitBranchHead(nn.Module):
         self.merge = nn.Linear(k * self.dim, self.mid_dim)
         self.unmerge_w = nn.Parameter(torch.zeros(k, self.mid_dim, self.dim))
         self.unmerge_b = nn.Parameter(torch.zeros(k, self.dim))
+    gd = geo_desc_mod.normalize_geo_desc(geo_desc)
+    self.geo_desc = gd["enabled"]
+    if self.geo_desc:   # (last: every other parameter's init unchanged)
+      heads = gd["heads"]
+      with torch.random.fork_rng(devices=[]):
+        if gd["kind"] == "pointnet":
+          self.geo_net = geo_desc_mod.PointNetDesc()
+        for block in list(self.blocks) + list(getattr(self, "mid_blocks", [])):
+          block.add_geo_desc(geo_desc_mod.kind_dim(gd["kind"]), gd["dim"], block.num_heads if heads == "all" else int(heads))
 
   def _rope_tables(self, grid, device):
     key = (grid, device)
@@ -1844,7 +1973,7 @@ class SplitBranchHead(nn.Module):
       return torch.utils.checkpoint.checkpoint(block, *args, use_reentrant=False)
     return block(*args)
 
-  def _middle(self, x, pack, cos_r, sin_r, ad_mid):
+  def _middle(self, x, pack, cos_r, sin_r, ad_mid, geo=None):
     """The middle (mid shared | merged) on the branch rows x (K, T, D) -> (K, T, D).
     shared: every branch's rows through the same K = 1 blocks, as ONE sequence in the joint row order (row i of branch j is row
             K i + j: the attention segments are the branch blocks' K * cu_global), RoPE at each row's patch; no FiLM
@@ -1858,12 +1987,15 @@ class SplitBranchHead(nn.Module):
       cj, sj = cos_r.repeat_interleave(kk, 0), sin_r.repeat_interleave(kk, 0)
       seg_f, seg_b = pack.frame.repeat_interleave(kk), pack.b.repeat_interleave(kk)
       cu, mx = pack.cu_global * kk, pack.max_global * kk
+      gj = None if geo is None else geo.repeat_interleave(kk, 0)                             # the joint row order's
     else:
       h = self.merge(x.transpose(0, 1).reshape(t, kk * d))[None]                            # (1, T, mid_dim)
       cj, sj, seg_f, seg_b, cu, mx = cos_r, sin_r, pack.frame, pack.b, pack.cu_global, pack.max_global
+      gj = geo
+    extra = () if gj is None else (gj,)
     for block, cond in zip(self.mid_blocks, self.mid_cond):
       a, seg = (a_frame, seg_f) if cond == "frame" else (a_mean, seg_b)
-      h = self._run(block, h, cj, sj, a, seg, cu, mx, checkpoint=self.checkpoint_mid)
+      h = self._run(block, h, cj, sj, a, seg, cu, mx, *extra, checkpoint=self.checkpoint_mid)
     if self.mid == "shared":
       return h.reshape(t, kk, d).transpose(0, 1)
     return x + _bmm(h.expand(kk, -1, -1), self.unmerge_w, self.unmerge_b).to(x.dtype)
@@ -1873,9 +2005,12 @@ class SplitBranchHead(nn.Module):
     e = _bmm(F.gelu(_bmm(self.layer_embed, self.film1_w, self.film1_b)), self.film2_w, self.film2_b)
     return e.chunk(2, dim=-1)
 
-  def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None, branches=False):
-    """DiffusionHead.forward's arguments (hit: unused, accepted for the call's shape). branches: also return the branch outputs
-    (B, L, 16, H, W) (self.split_index's channels: SPLIT_INDEX by default, 14 for one opacity branch)."""
+  def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None, branches=False, geo=None):
+    """DiffusionHead.forward's arguments (hit: unused, accepted for the call's shape; geo (B, L, P, GEO_DIM): geo_desc's, required
+    then). branches: also return the branch outputs (B, L, 16, H, W) (self.split_index's channels: SPLIT_INDEX by default, 14 for
+    one opacity branch)."""
+    if (geo is None) == self.geo_desc:
+      raise ValueError(f"SplitBranchHead: geo_desc {'on: needs' if self.geo_desc else 'off: takes no'} geo descriptors (geo)")
     if t.dim() != 2:
       raise ValueError(f"SplitBranchHead: t must be (B, L) (colour_noise joint), got {tuple(t.shape)}")
     b, l, p, _ = feats.shape
@@ -1893,6 +2028,9 @@ class SplitBranchHead(nn.Module):
     xb = x_net[:, :, self._branch_index].reshape(b, l, self.k, SPLIT_BRANCH_CHANNELS, *x_net.shape[-2:])
     patches = rearrange(xb, "b l k c (h py) (w px) -> b l (h w) k (c py px)", py=self.patch_size, px=self.patch_size)
     rows_f, rows_x = pack.gather(feats), pack.gather(patches).transpose(0, 1)                # (T, F), (K, T, 4 patch^2)
+    rows_g = None if geo is None else pack.gather(
+      geo_desc_mod.head_features(self, geo, pack).to(device=feats.device, dtype=torch.float32))   # (T, G)
+    gx = () if rows_g is None else (rows_g,)
     img = _bmm(rows_f[None].expand(self.k, -1, -1), self.in_image_w, self.in_image_b)
     noise = _bmm(rows_x.to(rows_f.dtype), self.in_noise_w, self.in_noise_b)
     x = torch.cat([img, noise], dim=-1) + self.branch_embed[:, None].to(img.dtype)          # (K, T, D)
@@ -1914,15 +2052,15 @@ class SplitBranchHead(nn.Module):
       segs = {"joint": (cu, mx), "patch": (cu, mx)}
     for i, (block, cond) in enumerate(zip(self.blocks, self.cond)):
       if i == self.n_in and self.mid != "none":
-        x = self._middle(x, pack, cos_r, sin_r, ad_mid)
+        x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g)
       if cond == "frame":
         x = x * (1 + gamma) + beta
         a, seg = ad_frame, pack.frame
       else:
         a, seg = ad_mean, pack.b
-      x = self._run(block, x, cos_r, sin_r, a, seg, *segs[block.attn])
+      x = self._run(block, x, cos_r, sin_r, a, seg, *segs[block.attn], *gx)
     if self.mid != "none" and self.n_in == len(self.blocks):   # (out_blocks 0: the middle last)
-      x = self._middle(x, pack, cos_r, sin_r, ad_mid)
+      x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g)
     y = _bmm(x, self.out_w, self.out_b)                                                      # (K, T, 4 patch^2)
     grid = int(round(p ** 0.5))
     y = pack.scatter(y.transpose(0, 1))                                                      # (B, L, P, K, 4 patch^2)
@@ -2054,6 +2192,7 @@ class GSDiffusionModel(nn.Module):
   mask_attn = "none"             # diffusion.mask_attn.mode (set in __init__): not none = the head is given the hit mask
   split_branches = False         # diffusion.split_branches.enabled (set in __init__): the head is a SplitBranchHead
   fast_parts = False             # speedups.fast_loss_parts (set in __init__): training_loss's loss and parts from small sums
+  geo_desc = False               # diffusion.geo_desc.enabled (set in __init__): the head is given the tokens' geometry descriptors
 
   def __init__(self, cfg, stats):
     super().__init__()
@@ -2072,6 +2211,11 @@ class GSDiffusionModel(nn.Module):
     self.colour_separate = self.colour_noise["mode"] == "separate"
     mask_attn = normalize_mask_attn(d.get("mask_attn"))   # (configs without the key: none, as before)
     self.mask_attn = mask_attn["mode"]
+    # (configs without the key: off, no parameter, bit for bit)
+    self.geo_desc_cfg = geo_desc_mod.normalize_geo_desc(d.get("geo_desc"))
+    self.geo_desc = self.geo_desc_cfg["enabled"]
+    if self.geo_desc and normalize_corrector(d.get("corrector"))["enabled"]:
+      raise SystemExit("diffusion.geo_desc with diffusion.corrector: not implemented (refused)")
     self.backbone = hydra.utils.instantiate(cfg.model.backbone)
     split = normalize_split_branches(d.get("split_branches"))   # (configs without the key: off, the single trunk)
     self.split_branches = split["enabled"]
@@ -2100,7 +2244,7 @@ class GSDiffusionModel(nn.Module):
         image_dim=split["image_dim"], img_token_scale=float(d.img_token_scale),
         checkpoint_activations=bool(d.get("checkpoint_activations", False)),
         layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
-        attn_pattern=split["attn_pattern"], opacity_in=split["opacity_in"],
+        attn_pattern=split["attn_pattern"], opacity_in=split["opacity_in"], geo_desc=self.geo_desc_cfg,
         **({} if split["mid"] == "none" else {k: split[k] for k in ("mid", "in_blocks", "mid_blocks", "mid_dim", "out_blocks")}))
     else:
       self.head = DiffusionHead(
@@ -2111,7 +2255,7 @@ class GSDiffusionModel(nn.Module):
         in_proj=str(d.get("in_proj", "shared")), in_proj_image_dim=d.get("in_proj_image_dim"),   # (without the keys: one shared projection)
         attention=str(d.get("attention", "frame_ray_global")),   # (configs without the key: the frame/ray/global pattern)
         film=str(d.get("film", "frame")),   # (configs without the key: the FiLM at the frame positions only)
-        colour_separate=self.colour_separate, mask_attn=mask_attn)
+        colour_separate=self.colour_separate, mask_attn=mask_attn, geo_desc=self.geo_desc_cfg)
     self.corrector_cfg = normalize_corrector(d.get("corrector"))   # (configs without the key: off, no parameter, bit for bit)
     if self.corrector_cfg["enabled"]:
       bad = [k for k, v in (("colour_noise separate", self.colour_separate),
@@ -2205,12 +2349,14 @@ class GSDiffusionModel(nn.Module):
       return None
     return PackIndex(token_keep(hit, self.patch_size, self.token_drop))
 
-  def _head(self, feats, x_net, t, pack, uncond=None, hit=None, head=None):
+  def _head(self, feats, x_net, t, pack, uncond=None, hit=None, head=None, geo=None):
     """self.head (or `head`: the corrector), with the pack only when there is one (token_drop none: the head's call exactly as
     before), the null-condition mask uncond (B,) only when there is one, and the hit mask (B, L, H, W) only with diffusion.mask_attn
-    on."""
+    on, and the geometry descriptors geo only when given (diffusion.geo_desc)."""
     head = self.head if head is None else head
     kw = {"hit": hit} if self.mask_attn != "none" else {}
+    if geo is not None:
+      kw["geo"] = geo
     if uncond is not None:
       return head(feats, x_net, t, pack, uncond=uncond, **kw)
     if kw:
@@ -2252,7 +2398,7 @@ class GSDiffusionModel(nn.Module):
       raise ValueError(f"condition must be True, False or a ({b},) bool tensor, got {condition.dtype} {tuple(condition.shape)}")
     return ~condition
 
-  def predict_x0(self, image, hit, x_net, t, condition=True, feats=None):
+  def predict_x0(self, image, hit, x_net, t, condition=True, feats=None, geo=None):
     """The head's x0 prediction (B, L, C, H, W, normalized) for the network input x_net (B, L, C, H, W: the noisy grid, invalid
     slots already noise, as training_loss / sample build it) at timesteps t (B, L), with diffusion.token_drop's packing from hit.
     condition: True (conditional) | False (unconditional: every sample's image tokens the null) | a (B,) bool tensor (True = that
@@ -2260,17 +2406,18 @@ class GSDiffusionModel(nn.Module):
     feats = self._feats(image) if feats is None else feats
     a = self.input_mask(hit)[:, :, None].to(x_net.dtype)
     return self._head(feats, self._net_input(x_net, a), t, self.pack(hit), self._uncond(condition, x_net.shape[0], x_net.device),
-                      hit=hit)
+                      hit=hit, geo=geo)
 
-  def _guided_x0(self, feats, x_net, t, pack, guidance, hit=None):
+  def _guided_x0(self, feats, x_net, t, pack, guidance, hit=None, geo=None):
     """The guided x0 prediction (float) of one sampler step inside the guidance interval: x0_u + scale * (x0_c - x0_u), on
     guidance["fields"] only (the other channels: the conditional prediction). Scale 0 on all fields: the unconditional forward
     alone."""
     s, fields = guidance["scale"], guidance["fields"]
-    x_u = self._head(feats, x_net, t, pack, torch.ones(x_net.shape[0], dtype=torch.bool, device=x_net.device), hit=hit).float()
+    x_u = self._head(feats, x_net, t, pack, torch.ones(x_net.shape[0], dtype=torch.bool, device=x_net.device), hit=hit,
+                     geo=geo).float()
     if s == 0.0 and fields is None:
       return x_u
-    x_c = self._head(feats, x_net, t, pack, hit=hit).float()
+    x_c = self._head(feats, x_net, t, pack, hit=hit, geo=geo).float()
     out = x_u + s * (x_c - x_u)
     if fields is not None:
       on = torch.zeros(CHANNELS, dtype=torch.bool, device=out.device)
@@ -2280,9 +2427,29 @@ class GSDiffusionModel(nn.Module):
     return out
 
   def inputs(self, batch, device):
-    """(image, hit mask, per-volume seeds, floor context): the noise of a sample is a function of its volume (see eval_noise)."""
+    """(image, hit mask, per-volume seeds, floor context, geometry descriptors): the noise of a sample is a function of its volume
+    (see eval_noise); the descriptors geo_inputs' (None without diffusion.geo_desc)."""
     seeds = [self.eval_seed + int(v) for v in batch["source_view"]]
-    return batch["image"].to(device), batch["source"]["hit"].to(device), seeds, self.floor_context(batch, device)
+    hit = batch["source"]["hit"].to(device)
+    return batch["image"].to(device), hit, seeds, self.floor_context(batch, device), self.geo_inputs(batch, device, hit=hit)
+
+  def geo_inputs(self, batch, device, hit=None):
+    """diffusion.geo_desc: the tokens' geometry descriptors (B, L, P, GEO_DIM) float32 (geo_desc.descriptor) from the batch's source
+    view -- its depth-peel hit points xyz_cam, hit mask (or `hit`) and K_depth; None when off."""
+    if not self.geo_desc:
+      return None
+    src = batch["source"]
+    hit = src["hit"].to(device) if hit is None else hit
+    g = self.geo_desc_cfg
+    return geo_desc_mod.descriptor(src["xyz_cam"].to(device), hit, src["K_depth"].to(device), self.patch_size, g["source"],
+                                   g["min_hits"], g["kind"])
+
+  def _geo_once(self, geo, pack):
+    """The sampler's descriptors, embedded ONCE per call (kind pointnet: the head's PointNet on the clean points of the kept
+    tokens; hand / None: as given): every step's head call reuses them."""
+    if geo is None:
+      return None
+    return geo_desc_mod.head_features(self.head, geo, pack)
 
   def floor_context(self, batch, device):
     """What decode needs of the batch for scale_floor_mode add (decode_x0's floor), else None."""
@@ -2344,7 +2511,7 @@ class GSDiffusionModel(nn.Module):
     return (1 - a).expand_as(x_net).to(x_net.dtype)
 
   def training_loss(self, image, hit, x0_raw, seeds=None, return_pred=False, t=None, condition=None, x0_input_raw=None,
-                    corrector=False, dead=None):
+                    corrector=False, dead=None, geo=None):
     """The masked x0 loss. Returns (loss, parts, counts): parts = per-field and per-t-bucket detached means, counts the number of valid
     slots each is a mean over (a bucket can be empty: it is not a mean then, and must not be logged). seeds: per-volume seeds
     for the timesteps and the noise (validation); None: the global random stream. return_pred: also the prediction x0_hat
@@ -2369,7 +2536,8 @@ class GSDiffusionModel(nn.Module):
     is the noise (as at the invalid slots) and they are in no loss (the x0 loss, its parts, the split form, the corrector's); the
     token packing (and mask_attn's mask) stay the hit mask's, as when sampling. None: every hit slot, as before.
     diffusion.fill loss hit: the losses (x0, parts, the corrector's) over the hit slots only (a_loss); the filled no-hit slots of
-    kept tokens are still the network's (and the corrector's) noisy input (a). Otherwise a_loss = a."""
+    kept tokens are still the network's (and the corrector's) noisy input (a). Otherwise a_loss = a.
+    geo: the tokens' geometry descriptors (geo_inputs; diffusion.geo_desc only)."""
     if corrector and not self.has_corrector:
       raise ValueError("training_loss(corrector=True): the model has no corrector (diffusion.corrector.enabled)")
     feats = self._feats(image)
@@ -2408,17 +2576,18 @@ class GSDiffusionModel(nn.Module):
     else:
       uncond = self._uncond(condition, b, x0.device)
     if self.fast_parts:   # speedups.fast_loss_parts: the same loss (to rounding; its gradients bit for bit) and parts from sums
-      return self._training_loss_fast(feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss)
+      return self._training_loss_fast(feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss,
+                                      geo=geo)
     valid = a_loss.sum().clamp_min(1)
     pack = self.pack(hit)   # (built once: the denoiser's and the corrector's calls use the same tokens)
     if self.split_branches:   # every branch on its own channels (each opacity on its own): the mean over the 16 predicted channels
       idx = self.split_index                                                          # (16 | opacity_in of one branch: 14)
-      x0_hat, x0_br = self.head(feats, x_net, t_head, pack, uncond=uncond, branches=True)
+      x0_hat, x0_br = self.head(feats, x_net, t_head, pack, uncond=uncond, branches=True, **({} if geo is None else {"geo": geo}))
       err_br = (x0_br.float() - x0[:, :, list(idx)]).square()                         # (B, L, 16, H, W)
       loss = self._split_loss(err_br * a_loss, valid)
       err = (x0_hat.float() - x0).square()                                            # the merged prediction's: the parts below
     else:
-      x0_hat = self._head(feats, x_net, t_head, pack, uncond, hit=hit)
+      x0_hat = self._head(feats, x_net, t_head, pack, uncond, hit=hit, geo=geo)
       err = (x0_hat.float() - x0).square()                                            # (B, L, C, H, W)
       loss = (err * a_loss).sum() / (valid * CHANNELS)
     with torch.no_grad():
@@ -2457,7 +2626,8 @@ class GSDiffusionModel(nn.Module):
       return (loss, parts, counts, x0_hat, t) + extra
     return (loss, parts, counts) + extra
 
-  def _training_loss_fast(self, feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss=None):
+  def _training_loss_fast(self, feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss=None,
+                          geo=None):
     """training_loss after the noising, speedups.fast_loss_parts: every masked sum over the slots done once, per (volume, layer,
     channel) -- S (B, L, C) of the merged prediction's squared error (no graph), Sbr (B, L, 16) of the branch outputs' (split_branches)
     -- and the loss and every part (the same keys and counts) from those. The counts are exact (sums of 0/1 under 2^24); the loss
@@ -2481,9 +2651,9 @@ class GSDiffusionModel(nn.Module):
       return sg.sum() / (valid * CHANNELS), sg.detach(), None
 
     if self.split_branches:
-      x0_hat, x0_br = self.head(feats, x_net, t_head, pack, uncond=uncond, branches=True)
+      x0_hat, x0_br = self.head(feats, x_net, t_head, pack, uncond=uncond, branches=True, **({} if geo is None else {"geo": geo}))
     else:
-      x0_hat, x0_br = self._head(feats, x_net, t_head, pack, uncond, hit=hit), None
+      x0_hat, x0_br = self._head(feats, x_net, t_head, pack, uncond, hit=hit, geo=geo), None
     loss, S, Sbr = losses(x0_hat, x0_br)
     parts, counts = {}, {}
     with torch.no_grad():
@@ -2570,7 +2740,7 @@ class GSDiffusionModel(nn.Module):
       parts[name] = ((err * in_bucket).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
 
   @torch.no_grad()
-  def xt_probe(self, image, hit, x0_raw, seeds, ts, gain_delta=0.01):
+  def xt_probe(self, image, hit, x0_raw, seeds, ts, gain_delta=0.01, geo=None):
     """The x_t reliance probe (diffusion.probe): does the x0 prediction use the noisy input, or only the image? Per volume and per
     shared timestep t in ts (every layer at t, as in the sampler), from x_t = (1 - t) x0 + t eps with the volume's own seeded noise
     (eval_noise: the validation loss's; invalid slots at the noise, through _net_input, as the model always sees them):
@@ -2596,6 +2766,7 @@ class GSDiffusionModel(nn.Module):
       x0, h = x0_all[i:i + 1], hit[i:i + 1]
       feats = self._feats(image[i:i + 1])
       pack = self.pack(h)
+      gi = None if geo is None else self._geo_once(geo[i:i + 1], pack)
       _, eps = self.eval_noise([seeds[i]], x0.shape, device)
       a = self.input_mask(h)[:, :, None].to(x0.dtype)                                # (1, L, 1, H, W)
       n = a.sum() * CHANNELS
@@ -2609,7 +2780,7 @@ class GSDiffusionModel(nn.Module):
         # the deterministic control (schedule.fixed_t) has no other timestep (as training_loss); its input has no x_t anyway
         t_in = torch.full((1, l), float(self.schedule.fixed_t) if self.schedule.fixed_t is not None else t, device=device)
         x_t = (1 - t) * x0 + t * eps
-        head = lambda x, f=feats: self._head(f, self._net_input(a * x + (1 - a) * eps, a), t_in, pack, hit=h).float()
+        head = lambda x, f=feats: self._head(f, self._net_input(a * x + (1 - a) * eps, a), t_in, pack, hit=h, geo=gi).float()
         masked_mse = lambda pred: ((pred - x0).square() * a).sum() / n
         res["err_model"][i] = masked_mse(head(x_t))
         res["err_copy"][i] = masked_mse((1 - t) / ((1 - t) ** 2 + t ** 2) * x_t)
@@ -2626,8 +2797,9 @@ class GSDiffusionModel(nn.Module):
   @torch.no_grad()
   def sample(self, image, hit, seeds=None, steps=None, project=None, floor=None, guidance=None, inject=None, t_min=0.0,
              lock=None, colour_schedule=None, hidden_shift=None, trajectory=None, hidden_shift_grid="visible",
-             visible_steps=None, corrector_k=None):
-    """20 Euler steps of the flow from pure noise -> the Gaussian dict. The noise of volume i is a function of seeds[i] (default:
+             visible_steps=None, corrector_k=None, geo=None):
+    """geo: the tokens' geometry descriptors (geo_inputs; diffusion.geo_desc only; every step's head call gets them).
+    20 Euler steps of the flow from pure noise -> the Gaussian dict. The noise of volume i is a function of seeds[i] (default:
     eval_seed + i): reproducible. Invalid slots stay at the noise. project: applied to every step's x0 prediction before it is used
     (e.g. format_projection; the last step's x0 prediction is the output).
     guidance: classifier-free guidance (diffusion.cfg's keys; None: the model's, self.guidance). scale 1: the conditional
@@ -2696,7 +2868,7 @@ class GSDiffusionModel(nn.Module):
       raise ValueError("colour_schedule: only for a diffusion.colour_noise.mode=separate model")
     if self.colour_separate:
       return self._sample_separate(image, hit, seeds, steps, project, floor, guidance, inject, t_min, lock,
-                                   normalize_colour_schedule(colour_schedule))
+                                   normalize_colour_schedule(colour_schedule), geo=geo)
     if guidance is None:
       guidance = self.guidance
     else:
@@ -2723,6 +2895,7 @@ class GSDiffusionModel(nn.Module):
       ts_l[:, 0] = 0.0
       ts_l[:visible_steps + 1, 0] = torch.linspace(1.0, 0.0, visible_steps + 1, device=image.device)
     pack = self.pack(hit)   # the same tokens at every step
+    geo = self._geo_once(geo, pack)
     if inject is not None:
       inj_x0, fields = inject
       onestep = isinstance(inj_x0, str)
@@ -2747,9 +2920,9 @@ class GSDiffusionModel(nn.Module):
       x_net = self._net_input(a * x + (1 - a) * eps, a)
       lo, hi = guidance["interval"]
       if guidance["scale"] != 1.0 and lo <= float(t) <= hi:
-        x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit)
+        x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit, geo=geo)
       else:
-        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit).float()
+        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit, geo=geo).float()
       for _ in range(corrector_k):   # Correction Training: K corrector calls on the raw prediction, x_t and t fixed
         x0_hat = self._correct(feats, x0_hat, eps, a, t_l, pack, hit=hit).float()
       if project is not None:
@@ -2770,7 +2943,7 @@ class GSDiffusionModel(nn.Module):
     return self.decode(x, floor)
 
   @torch.no_grad()
-  def _sample_separate(self, image, hit, seeds, steps, project, floor, guidance, inject, t_min, lock, cs):
+  def _sample_separate(self, image, hit, seeds, steps, project, floor, guidance, inject, t_min, lock, cs, geo=None):
     """sample() for a colour_noise separate model (see there): the geometry channels on t_g, the colour channels on cs's t_c."""
     if guidance is None:
       guidance = self.guidance
@@ -2789,6 +2962,7 @@ class GSDiffusionModel(nn.Module):
     colour[X0_SLICES["sh_dc"]] = True
     colour = colour[None, None, :, None, None]
     pack = self.pack(hit)
+    geo = self._geo_once(geo, pack)
     if inject is not None:
       inj_x0, fields = inject
       onestep = isinstance(inj_x0, str)
@@ -2819,9 +2993,9 @@ class GSDiffusionModel(nn.Module):
       x_net = self._net_input(a * x + (1 - a) * eps, a)
       lo, hi = guidance["interval"]
       if guidance["scale"] != 1.0 and lo <= float(tg) <= hi:
-        x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit)
+        x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit, geo=geo)
       else:
-        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit).float()
+        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit, geo=geo).float()
       if project is not None:
         x0_hat = project(x0_hat)
       if inject is not None and inj_x0 is None:
@@ -2832,7 +3006,7 @@ class GSDiffusionModel(nn.Module):
       x = x_next if lock is None else torch.where(free[None, :, None, None, None], x_next, x)
     return self.decode(x, floor)
 
-  def sample_staged(self, image, hit, stages, seeds=None, steps=None, floor=None, t_min=0.0, **kw):
+  def sample_staged(self, image, hit, stages, seeds=None, steps=None, floor=None, t_min=0.0, geo=None, **kw):
     """Layer-staged sampling: stages = groups of depth layers (e.g. [[0], [1, 2, 3, 4, 5]]), denoised one group after the other, each
     over `steps` Euler steps. While a group is denoised, the earlier groups are held at their finished (normalized) state and given at
     t = 0, the later groups stay at the sampler's pure noise and are given at t = 1. Same noise (seeds) as sample(). Returns the
@@ -2846,6 +3020,7 @@ class GSDiffusionModel(nn.Module):
     _, eps = self.eval_noise(seeds, (b, l, CHANNELS, *hit.shape[-2:]), image.device)
     a = self.input_mask(hit)[:, :, None].to(eps.dtype)
     pack = self.pack(hit)
+    geo = self._geo_once(geo, pack)
     x = eps.clone()
     ts = torch.linspace(1.0, 0.0, steps + 1, device=image.device)
     done = torch.zeros(l, dtype=torch.bool, device=x.device)
@@ -2856,7 +3031,7 @@ class GSDiffusionModel(nn.Module):
         t = ts[i]
         t_l = torch.where(act, t, torch.where(done, torch.zeros_like(t), torch.ones_like(t)))[None].expand(b, l)
         x_net = self._net_input(a * x + (1 - a) * eps, a)
-        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit).float()
+        x0_hat = self._head(feats, x_net, t_l, pack, hit=hit, geo=geo).float()
         x_next = x - (t - ts[i + 1]) * (x - x0_hat) / (t.clamp(min=t_min) if t_min > 0 else t)
         x = torch.where(act[None, :, None, None, None], x_next, x)
       done |= act
@@ -2871,8 +3046,12 @@ class GSDiffusionModel(nn.Module):
                      opacity_form=self.opacity_form, opacity_eps=self.opacity_eps)
 
   def forward(self, inputs):
-    image, hit, seeds, floor = inputs
-    return self.sample(image, hit, seeds, floor=floor)
+    """inputs: inputs()'s (image, hit, seeds, floor, geo) (a 4-tuple: geo None)."""
+    image, hit, seeds, floor = inputs[:4]
+    geo = inputs[4] if len(inputs) > 4 else None
+    if geo is None:
+      return self.sample(image, hit, seeds, floor=floor)
+    return self.sample(image, hit, seeds, floor=floor, geo=geo)
 
 
 # ---------------------------------------------------------------------------

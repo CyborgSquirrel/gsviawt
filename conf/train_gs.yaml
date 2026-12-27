@@ -433,6 +433,27 @@ diffusion:
     mode: none
     dim: 256
     hidden: 256
+  # Per-token GEOMETRY DESCRIPTOR in the attention (geo_desc.py): each token's (layer's patch's) depth-peel hit points (clean at
+  # every t) -> 10 numbers (linearity, planarity, scattering, curvature, |normal . camera up|, |normal . view ray|, extent / patch
+  # footprint, hit fraction, fill fraction, valid; z-scored with fixed dataset stats; fewer than max(3, min_hits) points: the
+  # shape features 0, valid 0). source: hits (the real hits) | ffill (World Tracing's forward fill: a pixel without a hit at
+  # layer l takes its layer l-1 point). Every attention block (trunk; split branch AND middle blocks, a patch's branch tokens
+  # share its descriptor) maps it to `dim` extra channels per head, for `heads` heads (all | the first n), appended to q
+  # (zero-initialized Linear with bias) and k (randomly initialized Linear, no bias) AFTER RoPE and outside the QK-norm; values
+  # unchanged; the softmax scale stays 1 / sqrt(64). A fresh model computes the baseline's attention (to kernel rounding).
+  # kind: hand (the 10 numbers above) | pointnet (learned, geo_desc.PointNetDesc): the token's points canonicalized (centred,
+  # / footprint, rotated into their covariance eigenframe: normal = z toward the camera) + validity -> a shared per-point MLP
+  # 4 -> 64 -> 128 (ReLU) -> masked max-pool -> LayerNorm (too-few tokens: 0) ++ tilt_up, tilt_view, hit / fill fraction,
+  # too-few flag (133 numbers) -> the same per-block q / k maps; computed once per training forward and once per sample (every
+  # sampler step reuses it). Not with diffusion.corrector. dim 8, all heads, D 1024 (16 heads): hand + 2.7 k parameters per
+  # trunk block; pointnet + 8.6 k for the PointNet and + 34.2 k per trunk block. Configs without the key: off.
+  geo_desc:
+    enabled: false
+    kind: hand
+    source: hits
+    min_hits: 8
+    dim: 8
+    heads: all
   # Split branches (MMDiT-style): instead of the single trunk, 4 transformers of width dim (heads of 64) x num_blocks, one per
   # channel group -- offset + opacity | sh_dc + opacity | scale + opacity | rotation -- each with its own input projection
   # (image features -> image_dim, its 4 x patch^2 noisy values -> dim - image_dim, + a learned branch embedding), AdaLN

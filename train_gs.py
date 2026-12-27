@@ -1194,10 +1194,12 @@ class GSLightningModule(pl.LightningModule):
   def _diffusion_losses(self, batch, seeded=False):
     """(loss, parts, counts, x0_hat, t); seeded: the timesteps and noise of each volume are a function of the volume (validation).
     diffusion.corrector: a sixth element, the corrector's loss dict (GSDiffusionModel.training_loss(corrector=True))."""
-    image, hit, seeds, _ = self.model.inputs(batch, self.device)
+    image, hit, seeds, _, geo = self.model.inputs(batch, self.device)
     x0_in = batch.get("x0_input_raw")   # augment.slot_shuffle_target canonical (training items only): the shuffled grid, noised
     corr = {"corrector": True} if getattr(self.model, "has_corrector", False) else {}
     corr.update(dead_kw(self.cfg, batch, self.device))
+    if geo is not None:   # diffusion.geo_desc (off: the call as before)
+      corr["geo"] = geo
     return self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds if seeded else None, return_pred=True,
                                     x0_input_raw=None if x0_in is None else x0_in.to(self.device), **corr)
 
@@ -1377,8 +1379,9 @@ class GSLightningModule(pl.LightningModule):
     k = min(int(p.volumes) - sum(int(r["n"]) for r in rows), int(batch["batch_size"]))
     if k <= 0:
       return
-    image, hit, seeds, _ = self.model.inputs(batch, self.device)
-    vals = self.model.xt_probe(image[:k], hit[:k], batch["x0_raw"][:k], seeds[:k], [float(t) for t in p.ts], float(p.gain_delta))
+    image, hit, seeds, _, geo = self.model.inputs(batch, self.device)
+    vals = self.model.xt_probe(image[:k], hit[:k], batch["x0_raw"][:k], seeds[:k], [float(t) for t in p.ts], float(p.gain_delta),
+                               **({} if geo is None else {"geo": geo[:k]}))
     rows.append({"n": k, "vals": vals})
 
   def _log_probe(self):
@@ -1438,10 +1441,11 @@ class GSLightningModule(pl.LightningModule):
     t (t = 1: the 1-step sample, the x0 prediction from pure noise). One forward and one render for the whole batch."""
     B = batch["batch_size"]
     tv = torch.tensor([self._pop_val_t(stage) for _ in range(B)], device=self.device)   # (B,)
-    image, hit, seeds, floor = self.model.inputs(batch, self.device)
+    image, hit, seeds, floor, geo = self.model.inputs(batch, self.device)
     L = hit.shape[1]
     x0_hat = self.model.training_loss(image, hit, batch["x0_raw"].to(self.device), seeds=seeds, return_pred=True,
-                                      t=tv[:, None].expand(B, L), **dead_kw(self.cfg, batch, self.device))[3]
+                                      t=tv[:, None].expand(B, L), **dead_kw(self.cfg, batch, self.device),
+                                      **({} if geo is None else {"geo": geo}))[3]
     per = self._photom_per_volume(batch, prune_dead(self.cfg, batch, self.model.decode(x0_hat, floor)))
     for v in sorted(set(tv.tolist())):
       self._log_photom(stage, per, (tv == v).float(), f"loss/photom_t{v:g}")
