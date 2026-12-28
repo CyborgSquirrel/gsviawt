@@ -454,6 +454,12 @@ diffusion:
     min_hits: 8
     dim: 8
     heads: all
+    # speed variants (bla/geo_desc/speed; the defaults = the channels as above): mode concat (appended: head dim 64 + dim, which
+    # the flash kernel runs in its 96 bucket, ~1.5x the attention) | add (added into the last `dim` q / k channels after RoPE,
+    # head dim stays 64; both maps zero-initialized). blocks: all | mid | branch (a split head's middle / branch blocks only) |
+    # a list of block indices (trunk blocks; split: branch blocks, then middle blocks).
+    mode: concat
+    blocks: all
   # Split branches (MMDiT-style): instead of the single trunk, 4 transformers of width dim (heads of 64) x num_blocks, one per
   # channel group -- offset + opacity | sh_dc + opacity | scale + opacity | rotation -- each with its own input projection
   # (image features -> image_dim, its 4 x patch^2 noisy values -> dim - image_dim, + a learned branch embedding), AdaLN
