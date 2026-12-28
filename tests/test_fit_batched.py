@@ -529,6 +529,64 @@ def test_oom_retry_splits_to_single_and_equals_a_normal_fit(toy, tmp_path, monke
   _assert_same_fit(tmp_path / "ref", tmp_path / "oom", range(4), smooth)
 
 
+def _group_starts(tmp_path, monkeypatch, fastpen, device="cpu"):
+  """fit_shard over 8 meshes in 4 groups of 2 (smoothness on); at the start of every group (run_group): the live
+  SmoothPenalty / CombinedTables / FinetuneTables instances, the live tensors (count, storage bytes) and CUDA allocated bytes.
+  -> (that per group, the mesh heads seen)"""
+  import gc
+  import weakref
+  import smooth_fast
+  h5 = tmp_path / "render.h5"
+  _synthetic_h5(h5, n_mesh=8)
+  refs = []
+  for mod, name in ((an, "SmoothPenalty"), (smooth_fast, "CombinedTables"), (smooth_fast, "FinetuneTables")):
+    cls = getattr(mod, name)
+    init = (lambda c: lambda self, *a, **k: (c.__init__(self, *a, **k), refs.append(weakref.ref(self)))[0])(cls)
+    monkeypatch.setattr(mod, name, type(name, (cls,), {"__init__": init}))
+  seen, heads, orig = [], [], fb.run_group
+
+  def run_group(hs, *a, **k):
+    gc.collect()
+    ts = [o for o in gc.get_objects() if torch.is_tensor(o)]
+    seen.append({"alive": sum(r() is not None for r in refs), "tensors": len(ts),
+                 "bytes": sum(t.untyped_storage().nbytes() for t in ts),
+                 "cuda": torch.cuda.memory_allocated() if device == "cuda" else 0})
+    del ts
+    heads.extend(hs)
+    return orig(hs, *a, **k)
+  monkeypatch.setattr(fb, "run_group", run_group)
+  fb.fit_shard(_e2e_cfg(h5, tmp_path / "fit", mesh_indices="all", device=device, smooth={"lam": 0.5, "ramp": 0.3},
+                        batch={"meshes": 2, "finetune": 2, "fast_step": True, "compile": False, "prefetch": False,
+                               "fast_penalty": fastpen}))
+  assert len(seen) == 4 and len(refs) >= 8
+  return seen, heads
+
+
+@pytest.mark.parametrize("fastpen", [False, True])
+def test_no_state_kept_across_groups(toy, tmp_path, monkeypatch, fastpen):
+  """a finished group leaves nothing behind (the Dec 27 builder leak: every mesh's SmoothPenalty -- its per-view slot / pair
+  tables on the GPU -- stayed referenced from the worker's mesh heads until the shard ended, + the anchors on the host): at the
+  start of each group no penalty / fast-penalty table of an earlier group is alive and the heads hold no fit state; the live
+  tensors don't grow from group to group. (What is left, ~15 small tensors: the last fine-tune batch's grids waiting in the
+  writer -- numpy views of CPU tensors on CPU, host copies on a GPU.) Before the fix: alive 0, 2, 4, 6; tensors 1, 61, 107, 153."""
+  seen, heads = _group_starts(tmp_path, monkeypatch, fastpen)
+  assert [s["alive"] for s in seen] == [0, 0, 0, 0], seen
+  assert all(k not in h for h in heads for k in ("smooth", "ft_pens", "anchors", "params", "cams", "views"))
+  assert seen[3]["tensors"] <= seen[1]["tensors"] and seen[3]["bytes"] <= 1.25 * seen[1]["bytes"], seen
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("fastpen", [False, True])
+def test_no_gpu_memory_growth_across_groups(tmp_path, monkeypatch, fastpen):
+  """the same on the GPU with gsplat: CUDA allocated memory at the start of groups 2, 3, 4 is the same (nothing of a finished
+  group stays on the device)"""
+  if not torch.cuda.is_available():
+    pytest.skip("needs CUDA")
+  seen, _ = _group_starts(tmp_path, monkeypatch, fastpen, device="cuda")
+  assert [s["alive"] for s in seen] == [0, 0, 0, 0], seen
+  assert seen[1]["cuda"] == seen[2]["cuda"] == seen[3]["cuda"], seen
+
+
 def test_oom_single_mesh_still_raises(toy, tmp_path, monkeypatch, caplog):
   """a mesh that OOMs alone is the fatal fit error (as before): it propagates, no mesh of the group gets a combined fit"""
   import logging

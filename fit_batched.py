@@ -869,8 +869,8 @@ def run_worker(cfg, meshes):
       n_done += len(hs)
       el = time.time() - t_start
       log.info("worker: %d meshes in %.0f s (%.1f s / mesh, %.1f meshes/h)", n_done, el, el / n_done, 3600 * n_done / el)
-      for h in hs:   # free the GPU tensors
-        for k in ("cams", "held_cams", "params", "views", "held_views"):
+      for h in hs:   # free the GPU tensors (the penalties hold every view's slot / pair tables) and the host anchors: `heads`
+        for k in ("cams", "held_cams", "params", "views", "held_views", "smooth", "ft_pens", "anchors"):   # keeps h to the end
           h.pop(k, None)
       tw = time.time()
   finally:
