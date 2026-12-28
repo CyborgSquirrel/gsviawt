@@ -1254,6 +1254,15 @@ class DiTBlock(AttentionBlock):
     """The block's (q, k[, v]) terms of the validity embedding mask, or None."""
     return None if mask is None else self.mask_proj(mask)
 
+  def _geo_in(self, x, geo):
+    """diffusion.geo_desc: (x, geo for the attention). inject residual / both: x + geo_res(geo) (before the norm: q, k, v and the
+    MLP all see it); the attention gets geo only with the q / k channels (geo_proj)."""
+    if geo is None:
+      return x, None
+    if hasattr(self, "geo_res"):
+      x = x + self.geo_res(geo).to(x.dtype)
+    return x, (geo if hasattr(self, "geo_proj") else None)
+
   def _attend_normed(self, h, cos, sin, add=None, geo=None):
     """Like AttentionBlock._attend, with the (modulated) normalization already applied. geo: the tokens' descriptors (n, s, G)
     (diffusion.geo_desc: this block's geo_proj appends their channels to q / k after RoPE) or None."""
@@ -1301,6 +1310,7 @@ class DiTBlock(AttentionBlock):
   def forward(self, x, cos, sin, adaln, mask=None, geo=None):
     """mask: the validity embedding (B, L, P, dim_m) (diffusion.mask_attn) or None. geo: the tokens' descriptors (B, L, P, G)
     (diffusion.geo_desc) or None."""
+    x, geo = self._geo_in(x, geo)
     b, l, p, d = x.shape
     mod = (self.modulation + adaln.float()).unbind(2)                 # six (B, L or 1, D)
     shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = (m[:, :, None, :] for m in mod)
@@ -1338,6 +1348,7 @@ class DiTBlock(AttentionBlock):
     """forward on the packed rows x (T, D) of a PackIndex. adaln (N, 6, D) and seg (T,): row i is modulated by adaln[seg[i]] (the
     frame blocks: N = B * L, one per (sample, layer); ray / global: N = B, the layers' mean). mask: the rows' validity embedding
     (T, dim_m) or None. geo: the rows' descriptors (T, G) or None."""
+    x, geo = self._geo_in(x, geo)
     mod = self.modulation + adaln.float()                                                    # (N, 6, D)
     row = lambda i: mod[:, i][seg]                                                           # (T, D), gathered when used
     h = (self.norm1(x).float() * (1 + row(1)) + row(0)).to(x.dtype)
@@ -1396,18 +1407,25 @@ class DiTTrunk(nn.Module):
       nn.init.zeros_(block.mask_proj.weight)
       nn.init.zeros_(block.mask_proj.bias)
 
-  def add_geo_desc(self, geo_dim, dim, heads, mode="concat", blocks="all"):
-    """diffusion.geo_desc: every block (blocks: those of geo_desc.geo_block_mask) gets its GeoProj `geo_proj` (see there). Called by
-    DiffusionHead after everything else."""
-    for block, on in zip(self.blocks, geo_desc_mod.geo_block_mask(blocks, len(self.blocks))):
-      if on:
+  def add_geo_desc(self, geo_dim, dim, heads, mode="concat", blocks="all", qk=True, residual=False):
+    """diffusion.geo_desc: every block (blocks: those of geo_desc.geo_block_mask) gets its GeoProj `geo_proj` (see there; qk) and / or
+    its zero-initialized residual map `geo_res` Linear(G, D) (residual: DiTBlock._geo_in). Called by DiffusionHead after everything
+    else."""
+    on = geo_desc_mod.geo_block_mask(blocks, len(self.blocks))
+    for block, o in zip(self.blocks, on):
+      if o and qk:
         block.geo_proj = GeoProj(geo_dim, self.num_heads, dim, self.num_heads if heads == "all" else int(heads), mode)
+    for block, o in zip(self.blocks, on):   # (after the q / k maps: inject both's q / k init = qk's)
+      if o and residual:
+        block.geo_res = nn.Linear(geo_dim, block.proj.out_features)
+        nn.init.zeros_(block.geo_res.weight)
+        nn.init.zeros_(block.geo_res.bias)
 
   @staticmethod
   def _extra(mask, geo, block=None):
     """The blocks' optional trailing arguments: () with neither (the calls as before), (mask,), or (mask, geo); block: geo only if
     that block has the channels (diffusion.geo_desc.blocks)."""
-    if block is not None and not hasattr(block, "geo_proj"):
+    if block is not None and not (hasattr(block, "geo_proj") or hasattr(block, "geo_res")):
       geo = None
     if geo is not None:
       return (mask, geo)
@@ -1574,8 +1592,9 @@ class DiffusionHead(nn.Module):
       with torch.random.fork_rng(devices=[]):
         if gd["kind"] == "pointnet":   # the learned descriptor (geo_desc.PointNetDesc), shared by every block
           self.geo_net = geo_desc_mod.PointNetDesc()
+        qk, res = geo_desc_mod.injects(gd)
         self.trunk.add_geo_desc(geo_desc_mod.kind_dim(gd["kind"]), gd["dim"], gd["heads"], gd.get("mode", "concat"),
-                                gd.get("blocks", "all"))
+                                gd.get("blocks", "all"), qk, res)
 
   def _read(self, h):
     """The trunk's output (..., dim) -> the x0 prediction (..., noise_dim)."""
@@ -1817,6 +1836,18 @@ class SplitBlock(nn.Module):
       with torch.no_grad():
         self.geo_k_w.zero_()
 
+  def add_geo_res(self, geo_dim):
+    """diffusion.geo_desc inject residual / both: per branch a zero-initialized Linear(G, D) with bias, stacked (K, G, D) / (K, D),
+    added to the rows before the block's norm (forward). Zeros: no random stream used."""
+    d = self.norm1_w.shape[1]
+    self.geo_res_w = nn.Parameter(torch.zeros(self.k, geo_dim, d))
+    self.geo_res_b = nn.Parameter(torch.zeros(self.k, d))
+
+  @property
+  def has_geo(self):
+    """The block reads the descriptors (q / k channels and / or the residual map)."""
+    return hasattr(self, "geo_ch") or hasattr(self, "geo_res_w")
+
   def geo_qk(self, g):
     """g (T, G) the rows' descriptors (every branch's row of a patch shares its patch's) -> (qg, kg), each (K, T, heads, dim)."""
     kk, t = self.k, g.shape[0]
@@ -1842,6 +1873,10 @@ class SplitBlock(nn.Module):
     so a sample's K * T_b rows are contiguous. attn branch: cu / max_len are the (branch, sample) segments of the BRANCH-MAJOR
     rows (row i of branch j is row j T + i; SplitBranchHead.forward's cu_branch); patch: cu / max_len not read."""
     kk, t, d = x.shape
+    if geo is not None and hasattr(self, "geo_res_w"):   # inject residual / both: before the norm
+      x = x + _bmm(geo.float()[None].expand(kk, -1, -1), self.geo_res_w, self.geo_res_b).to(x.dtype)
+    if not hasattr(self, "geo_ch"):   # (no q / k channels)
+      geo = None
     mod = self.modulation[:, None] + adaln.float()                                           # (K, N, 6, D)
     row = lambda i: mod[:, :, i][:, seg]                                                     # (K, T, D)
     h = (_ln(x, self.norm1_w, self.norm1_b).float() * (1 + row(1)) + row(0)).to(x.dtype)
@@ -1978,10 +2013,13 @@ class SplitBranchHead(nn.Module):
           self.geo_net = geo_desc_mod.PointNetDesc()
         allb = list(self.blocks) + list(getattr(self, "mid_blocks", []))
         on = geo_desc_mod.geo_block_mask(gd.get("blocks", "all"), len(self.blocks), len(allb) - len(self.blocks))
+        qk, res = geo_desc_mod.injects(gd)
         for block, o in zip(allb, on):
-          if o:
+          if o and qk:
             block.add_geo_desc(geo_desc_mod.kind_dim(gd["kind"]), gd["dim"], block.num_heads if heads == "all" else int(heads),
                                gd.get("mode", "concat"))
+          if o and res:
+            block.add_geo_res(geo_desc_mod.kind_dim(gd["kind"]))
 
   def _rope_tables(self, grid, device):
     key = (grid, device)
@@ -2043,7 +2081,7 @@ class SplitBranchHead(nn.Module):
       gj = geo
     for block, cond in zip(self.mid_blocks, self.mid_cond):
       a, seg = (a_frame, seg_f) if cond == "frame" else (a_mean, seg_b)
-      extra = () if gj is None or not hasattr(block, "geo_ch") else (gj,)   # (geo_desc.blocks: only the blocks with the channels)
+      extra = () if gj is None or not block.has_geo else (gj,)   # (geo_desc.blocks: only the blocks that read it)
       h = self._run(block, h, cj, sj, a, seg, cu, mx, *extra, checkpoint=self.checkpoint_mid)
     if self.mid == "shared":
       return h.reshape(t, kk, d).transpose(0, 1)
@@ -2106,7 +2144,7 @@ class SplitBranchHead(nn.Module):
         a, seg = ad_frame, pack.frame
       else:
         a, seg = ad_mean, pack.b
-      x = self._run(block, x, cos_r, sin_r, a, seg, *segs[block.attn], *(gx if hasattr(block, "geo_ch") else ()))
+      x = self._run(block, x, cos_r, sin_r, a, seg, *segs[block.attn], *(gx if block.has_geo else ()))
     if self.mid != "none" and self.n_in == len(self.blocks):   # (out_blocks 0: the middle last)
       x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g)
     y = _bmm(x, self.out_w, self.out_b)                                                      # (K, T, 4 patch^2)

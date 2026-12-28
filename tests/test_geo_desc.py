@@ -823,3 +823,93 @@ def test_speed_blocks_subset():
   for bad in ({"mode": "mul"}, {"blocks": "first"}, {"blocks": []}, {"blocks": [-1]}):
     with pytest.raises(ValueError):
       gdesc.normalize_geo_desc(bad)
+
+
+# ---------------------------------------------------------------- inject residual / both
+
+@pytest.mark.parametrize("inject", ["residual", "both"])
+@pytest.mark.parametrize("kw", LAYOUTS + [None], ids=["joint", "fact", "shared", "merged", "trunk"])
+def test_inject_residual(kw, inject):
+  """inject residual: a zero-initialized per-block (per-branch) Linear(G, width) added before each block's norm -- at init the
+  baseline, its gradient nonzero, trained the output depends on the descriptor; no q / k maps (both: also the q / k channels, whose
+  init is qk's); the descriptor embedded once per forward."""
+  ga = {**PN, "inject": inject}
+  torch.manual_seed(0)
+  if kw is None:
+    mk = lambda **g: gd.DiffusionHead(FEAT, L, patch_size=PS, attention="frame_ray_global", **g)
+  else:
+    mk = lambda **g: gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw, **g)
+  base = randomize_(mk()).eval()
+  torch.manual_seed(0)
+  geo = mk(geo_desc=ga).eval()
+  torch.manual_seed(0)
+  qk = mk(geo_desc=PN)
+  geo.load_state_dict(base.state_dict(), strict=False)
+  res = {n: p for n, p in geo.named_parameters() if "geo_res" in n}
+  blocks = list(geo.trunk.blocks) if kw is None else list(geo.blocks) + list(getattr(geo, "mid_blocks", []))
+  assert len(res) == 2 * len(blocks) and all((p == 0).all() for p in res.values())
+  widths = {p.shape[-1] for n, p in res.items() if n.endswith(("geo_res.bias", "geo_res_b"))}
+  want = ({geo.trunk.blocks[0].proj.out_features} if kw is None else
+          ({SPL["dim"], kw["mid_dim"]} if kw.get("mid") == "merged" else {SPL["dim"]}))
+  assert widths == want
+  qkn = {n for n in geo.state_dict() if "geo_" in n and "geo_res" not in n and not n.startswith("geo_net")}
+  assert (qkn == {n for n in qk.state_dict() if "geo_" in n and not n.startswith("geo_net")}) == (inject == "both")
+  if inject == "residual":
+    assert not qkn
+  else:   # both: the q / k maps' init is qk's
+    sq = qk.state_dict()
+    assert all(torch.equal(geo.state_dict()[n], sq[n]) for n in qkn)
+  feats, x_net, t = inputs(None, 4)
+  gp, hit = points_of()
+  pack = gd.PackIndex(gd.token_keep(hit, PS, "empty"))
+  with torch.no_grad():
+    assert rel(geo(feats, x_net, t, pack, geo=gp), base(feats, x_net, t, pack)) < 1e-6
+  geo.train()
+  calls = []
+  real = geo.geo_net.forward
+  geo.geo_net.forward = lambda *a, **k: calls.append(1) or real(*a, **k)
+  geo(feats, x_net, t, pack, geo=gp).square().sum().backward()
+  assert len(calls) == 1
+  del geo.geo_net.forward
+  assert all(p.grad.abs().sum() > 0 for n, p in res.items() if n.endswith(("weight", "_w")))
+  randomize_(geo, seed=5, geo_q=True)
+  with torch.no_grad():
+    a = geo(feats, x_net, t, pack, geo=gp)
+    assert torch.isfinite(a).all() and rel(a, geo(feats, x_net, t, pack, geo=gp[[1, 0, 3, 2]])) > 1e-4
+  if kw is None:   # the dense path too
+    with torch.no_grad():
+      assert torch.isfinite(geo(feats, x_net, t, geo=gp)).all()
+
+
+def test_inject_default_and_validation():
+  assert "inject" not in gdesc.normalize_geo_desc(PN) and gdesc.normalize_geo_desc({**PN, "inject": "both"})["inject"] == "both"
+  with pytest.raises(ValueError):
+    gdesc.normalize_geo_desc({"inject": "mlp"})
+  torch.manual_seed(0)
+  a = gd.DiffusionHead(FEAT, L, patch_size=PS, geo_desc=PN)
+  torch.manual_seed(0)
+  b = gd.DiffusionHead(FEAT, L, patch_size=PS, geo_desc={**PN, "inject": "qk"})
+  sa, sb = a.state_dict(), b.state_dict()
+  assert set(sa) == set(sb) and all(torch.equal(v, sb[k]) for k, v in sa.items())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("kw", [LAYOUTS[0], LAYOUTS[3]], ids=["joint", "merged"])
+def test_inject_residual_cuda_bf16(kw):
+  torch.manual_seed(0)
+  base = randomize_(gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw)).cuda().eval()
+  torch.manual_seed(0)
+  geo = gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw, geo_desc={**PN, "inject": "residual"}).cuda().eval()
+  geo.load_state_dict(base.state_dict(), strict=False)
+  feats, x_net, t = (z.cuda() for z in inputs(None, 4))
+  gp, hit = points_of()
+  gp, hit = gp.to("cuda"), hit.cuda()
+  pack = gd.PackIndex(gd.token_keep(hit, PS, "empty"))
+  with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+    assert torch.equal(geo(feats, x_net, t, pack, geo=gp), base(feats, x_net, t, pack))
+  geo.train()
+  with torch.autocast("cuda", dtype=torch.bfloat16):
+    y = geo(feats, x_net, t, pack, geo=gp)
+  y.float().square().sum().backward()
+  assert all(torch.isfinite(p.grad).all() for p in geo.parameters() if p.grad is not None)
+  assert geo.blocks[0].geo_res_w.grad.abs().sum() > 0

@@ -42,10 +42,13 @@ GEO_DIM = len(GEO_FEATURES)
 N_SHAPE = 7          # the first seven: zeroed (after the normalization) on a degenerate token
 GEO_SOURCES = ("hits", "ffill")
 GEO_DESC_DEFAULTS = dict(enabled=False, kind="hand", source="hits", min_hits=8, dim=8, heads="all", mode="concat",
-                         blocks="all")   # diffusion.geo_desc without the key: off
+                         blocks="all", inject="qk")   # diffusion.geo_desc without the key: off
 # mode: concat = the channels appended to q / k (head dim 64 + dim: the flash kernel's 96 bucket) | add = added into the last `dim`
 # channels of q / k (head dim stays 64; both maps zero-initialized). blocks: which blocks get them (geo_block_mask).
 GEO_MODES = ("concat", "add")
+# inject: where the descriptor goes -- qk (the q / k channels above) | residual (x <- x + W_g g before each block's norm, a
+# zero-initialized per-block (per-branch) Linear(G, width) with bias: feeds q, k, v and the MLP; no q / k channels) | both
+GEO_INJECTS = ("qk", "residual", "both")
 GEO_BLOCKS = ("all", "mid", "branch")
 CAMERA_UP = (0.0, -1.0, 0.0)   # OpenCV camera axes: y down (tilt_up = |n . up| = |n_y|, the same float: no up vector on the device)
 
@@ -62,8 +65,8 @@ GEO_STATS = {
 
 def normalize_geo_desc(g):
   """diffusion.geo_desc (None or missing keys: the defaults, off) -> {"enabled", "kind" (hand | pointnet), "source", "min_hits", "dim", "heads"} (heads: "all"
-  or a positive int, the number of each block's heads that get the channels, the first ones) + "mode" / "blocks" when not at
-  their defaults (concat / all)."""
+  or a positive int, the number of each block's heads that get the channels, the first ones) + "mode" / "blocks" / "inject"
+  when not at their defaults (concat / all / qk)."""
   g = {**GEO_DESC_DEFAULTS, **dict(g or {})}
   unknown = sorted(set(g) - set(GEO_DESC_DEFAULTS))
   if unknown:
@@ -101,7 +104,18 @@ def normalize_geo_desc(g):
       raise ValueError(f"diffusion.geo_desc.blocks: a non-empty list of block indices >= 0, got {g['blocks']!r}")
   if blocks != "all":
     out["blocks"] = blocks
+  inject = str(g["inject"])
+  if inject not in GEO_INJECTS:
+    raise ValueError(f"diffusion.geo_desc.inject must be one of {GEO_INJECTS}, got {inject!r}")
+  if inject != "qk":
+    out["inject"] = inject
   return out
+
+
+def injects(gd):
+  """(q / k channels?, residual?) of a normalize_geo_desc dict."""
+  inj = gd.get("inject", "qk")
+  return inj in ("qk", "both"), inj in ("residual", "both")
 
 
 def geo_block_mask(blocks, n_branch, n_mid=0):

@@ -460,6 +460,9 @@ diffusion:
     # a list of block indices (trunk blocks; split: branch blocks, then middle blocks).
     mode: concat
     blocks: all
+    # inject: qk (the q / k channels above) | residual (x <- x + W_g g before every block's norm -- feeding q, k, v and the MLP --
+    # a zero-initialized per-block Linear(G, width) with bias, per branch in split blocks; no q / k channels, head dim 64) | both
+    inject: qk
   # Split branches (MMDiT-style): instead of the single trunk, 4 transformers of width dim (heads of 64) x num_blocks, one per
   # channel group -- offset + opacity | sh_dc + opacity | scale + opacity | rotation -- each with its own input projection
   # (image features -> image_dim, its 4 x patch^2 noisy values -> dim - image_dim, + a learned branch embedding), AdaLN
