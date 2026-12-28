@@ -4,7 +4,7 @@ The data are fit_3dgs.py `gaussian_layout=layered` fits, one finalized grid .h5 
 finalize_fit_dataset.py: `mesh<M>_view<V>.h5`, (H, W, 6, .) arrays, NaN where a slot has no Gaussian). Gaussian POSITIONS come
 from the source view's point cloud (the depth peel, as everywhere in train_gs.py); the model generates, per slot, 14 channels
 (CHANNELS), normalized per channel (x0):
-    opacity (1)   logit, clamped to +-7
+    opacity (1)   logit, clamped to +-7 (diffusion.scale_encoding.opacity_form: or sqrt / softlogit of its sigmoid)
     scale (3)     log of the absolute size
     rotation (4)  unit quaternion in the source camera frame, sign canonicalized (w >= 0)
     sh_dc (3)     (rgb - 0.5) / SH_C0 (degree-0 colour, what the head's sh_dc means)
@@ -22,6 +22,7 @@ of 64 for the heads).
 
 import contextlib
 import glob
+import json
 import logging
 import math
 import os
@@ -32,18 +33,26 @@ import zipfile
 import h5py
 import hydra
 import numpy as np
+import polars as pl
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
 from einops import rearrange
+from omegaconf import OmegaConf
 from torch.utils.data import Dataset
 
 from diffusion_schedule import LayerAwareSchedule, normalize_colour_noise, sample_colour_geo
 # the x0 layout, SH_C0 and quat_forms live in gaussians.py (re-exported here: gs_diffusion.CHANNELS, gs_diffusion.SCALE, ...)
 from gaussians import SH_C0, X0_CHANNELS, X0_DIMS, X0_FIELDS, X0_SLICES, quat_forms  # noqa: F401
+from gaussians import OPACITY_FORMS, opacity_decode, opacity_from_logit, opacity_off_value
+import gs_dataset
 from gs_dataset import OPENGL_TO_OPENCV, rotate_quats_wxyz
 from gs_decoder import AttentionBlock, apply_rope, rope_cos_sin
+import grid_io
+import gs_fill
+import gs_pointdrop
+import gs_rotfix
 from grid_io import Grid, grid_shape, load_grid, read_grid  # noqa: F401  (load_grid: the dense dict, for the callers that want it)
 from util import register_eval_resolver
 
@@ -79,10 +88,13 @@ def sort_scale_axes(scale, quat):
   return permute_scale_axes(scale, quat, np.argsort(-scale, axis=1))
 
 
-ENCODING_DEFAULTS = dict(scale_order="keep", scale_floor_px=None, scale_floor_mode="max", rot_form="keep")   # what a config without the key means
+ENCODING_DEFAULTS = dict(scale_order="keep", scale_floor_px=None, scale_floor_mode="max", rot_form="keep",
+                         empty_opacity=None, empty_form="footprint",   # what a config without the key means
+                         opacity_form="logit", opacity_eps=0.02)        # (opacity_eps: softlogit's only)
 SCALE_ORDERS = ("keep", "sorted", "random")
-ROT_FORMS = ("keep", "canonical", "random")
+ROT_FORMS = ("keep", "canonical", "random", "bk")   # bk: gs_rotfix (neighbour-consistent versions, precomputed picks)
 SCALE_FLOOR_MODES = ("max", "add")
+EMPTY_FORMS = ("footprint", "floor", "floor_size")
 FLOOR_ADD_EPS = 0.1   # scale_floor_mode add: an axis at (or under) the floor is stored as this fraction of the floor above it
 
 
@@ -102,8 +114,25 @@ def normalize_encoding(encoding):
     raise ValueError(f"scale_order must be one of {SCALE_ORDERS}, got {e['scale_order']!r}")
   if e["rot_form"] not in ROT_FORMS:
     raise ValueError(f"rot_form must be one of {ROT_FORMS}, got {e['rot_form']!r}")
+  if e["rot_form"] == "bk" and e["scale_order"] == "random":
+    raise ValueError("rot_form bk: not with scale_order random (a fresh axis order re-randomizes the quaternion versions)")
+  if e["rot_form"] == "bk" and e["empty_opacity"] is not None:
+    raise ValueError("rot_form bk: not with empty_opacity (the empty Gaussians' identity rotation is not a picked version)")
   if e["scale_floor_mode"] not in SCALE_FLOOR_MODES:
     raise ValueError(f"scale_floor_mode must be one of {SCALE_FLOOR_MODES}, got {e['scale_floor_mode']!r}")
+  if e["empty_opacity"] is not None and not 0 < float(e["empty_opacity"]) < 1:
+    raise ValueError(f"empty_opacity must be in (0, 1) or null, got {e['empty_opacity']!r}")
+  if e["empty_form"] not in EMPTY_FORMS:
+    raise ValueError(f"empty_form must be one of {EMPTY_FORMS}, got {e['empty_form']!r}")
+  if e["empty_opacity"] is not None and e["empty_form"] in ("floor", "floor_size") and e["scale_floor_px"] is None:
+    raise ValueError(f"empty_form {e['empty_form']} needs scale_floor_px")
+  if e["opacity_form"] not in OPACITY_FORMS:
+    raise ValueError(f"opacity_form must be one of {OPACITY_FORMS}, got {e['opacity_form']!r}")
+  e["opacity_eps"] = float(e["opacity_eps"])
+  if not 0 < e["opacity_eps"] < 0.5:
+    raise ValueError(f"opacity_eps must be in (0, 0.5), got {e['opacity_eps']!r}")
+  if e["opacity_form"] != "logit" and e["empty_opacity"] is not None:
+    raise ValueError(f"opacity_form {e['opacity_form']}: not with empty_opacity (the empty Gaussians' rows are written as logits)")
   return e
 
 
@@ -112,6 +141,8 @@ def set_rot_form(q, rot_form, rng=None):
   one closest to no rotation in this frame); random: a uniformly random form per Gaussian; keep: q unchanged."""
   if rot_form == "keep":
     return q
+  if rot_form == "bk":
+    raise ValueError("set_rot_form: rot_form bk needs the grid's picks (encode_grid's rot_pick, gs_rotfix)")
   forms = quat_forms(q)
   pick = (np.abs(forms[:, :, 0]).argmax(1) if rot_form == "canonical"
           else (rng if rng is not None else np.random.default_rng()).integers(4, size=len(q)))
@@ -120,8 +151,11 @@ def set_rot_form(q, rot_form, rng=None):
 
 
 def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="keep", rng=None, scale_sort=None,
-                scale_floor_mode="max"):
+                scale_floor_mode="max", empty_opacity=None, empty_form="footprint", rows=False, rot_pick=None,
+                opacity_form="logit", opacity_eps=0.02):
   """The grid's Gaussians as raw (un-normalized) x0 channels, (CHANNELS, L, H, W) float32, zero at the slots without a Gaussian.
+  rows: only the valid slots' values instead, (N, CHANNELS) float32 in np.nonzero(valid) order (the dense x0's values there, bit for
+  bit: the dense one is these scattered into zeros).
   `grid`: a grid_io.Grid (read_grid: a sparse file's rows, used as they are) or load_grid's dense dict (gathered into one first: the
   same rows, so the same x0 bit for bit).
   `source`: the dataset item's "source" dict (xyz_cam (L, H, W, 3) with NaN where there is no hit, hit (L, H, W), pose_gl (4, 4),
@@ -136,10 +170,24 @@ def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="k
   call). scale_sort: the legacy boolean (True = sorted). Both render the same as the grid (bla/_test_scale_reencode.py: floor 0.1 px >= 56 dB PSNR
   against the original render over 5000 renders). rot_form (set_rot_form, after the sort): which of a Gaussian's 4 equivalent
   quaternions is stored -- keep (as fitted, in the camera frame: after the sort an effectively random one), canonical (largest
-  |w|), random (a fresh random one per call; rng: its generator, default a fresh one)."""
+  |w|), random (a fresh random one per call; rng: its generator, default a fresh one), bk (gs_rotfix: canonical, then the one of
+  the 8 versions (forms and their negatives) rot_pick (N,) 0..7 says, the grid's precomputed neighbour-consistent choice; the sign
+  as picked, not w >= 0).
+  empty_opacity: the fitted Gaussians with opacity below it are written as the canonical empty Gaussian (empty_gaussian_rows: opacity
+  empty_opacity / 2, on its point (offset 0), isotropic at one pixel footprint, identity rotation, colour 0.5 grey) instead of their
+  fitted, invisible-but-arbitrary parameters; the slot stays valid (the hit mask is the point cloud's). null: off.
+  empty_form: the empty Gaussian's opacity and size -- footprint (as above) | floor (opacity at the logit clamp, -OPACITY_LOGIT_CLAMP;
+  every axis exactly at the scale floor, scale_floor_px of a pixel at its depth) | floor_size (the floor's size, the footprint form's
+  opacity empty_opacity / 2).
+  opacity_form (gaussians.opacity_from_logit): the opacity channel is logit (the logit clipped at 1e-6 and clamped to
+  +-OPACITY_LOGIT_CLAMP, as always) | sqrt (sqrt of that logit's sigmoid) | softlogit (logit(opacity_eps + (1 - 2 opacity_eps) a) of
+  it): every form stores the same (clamped) opacities; decode_x0 inverts it (gaussians.opacity_decode). Not with empty_opacity."""
   # scale_order None: keep, or the legacy flag's choice; both given must agree
   e = normalize_encoding({**({"scale_order": scale_order} if scale_order is not None else {}), "scale_floor_px": scale_floor_px,
-                          "scale_floor_mode": scale_floor_mode, "rot_form": rot_form, **({"scale_sort": scale_sort} if scale_sort is not None else {})})
+                          "scale_floor_mode": scale_floor_mode, "rot_form": rot_form, **({"scale_sort": scale_sort} if scale_sort is not None else {}),
+                          "opacity_form": opacity_form, "opacity_eps": opacity_eps})
+  if e["opacity_form"] != "logit" and empty_opacity is not None:
+    raise ValueError(f"opacity_form {e['opacity_form']}: not with empty_opacity (the empty Gaussians' rows are written as logits)")
   scale_order, rot_form = e["scale_order"], e["rot_form"]
   if "random" in (scale_order, rot_form) and rng is None:
     rng = np.random.default_rng()
@@ -179,18 +227,52 @@ def encode_grid(grid, source, scale_order=None, scale_floor_px=None, rot_form="k
     elif scale_order == "random":
       scales, q = permute_scale_axes(scales, q, np.argsort(rng.random((len(q), 3)), axis=1))
     q = np.where(q[:, :1] < 0, -q, q)                                # q and -q are one rotation: w >= 0
-    quat[:] = set_rot_form(q, rot_form, rng)
+    if rot_form == "bk":   # the picked version of the canonical form (its sign included)
+      if rot_pick is None:
+        raise ValueError("encode_grid: rot_form bk needs rot_pick (gs_rotfix.read_picks)")
+      quat[:] = gs_rotfix.apply_picks(set_rot_form(q, "canonical"), rot_pick)
+    else:
+      quat[:] = set_rot_form(q, rot_form, rng)
+  elif rot_form == "bk" and rot_pick is not None and len(rot_pick):
+    raise ValueError(f"encode_grid: {len(rot_pick)} picks for a grid without Gaussians")
 
   opacity = np.clip(take("gaussian_opacities"), 1e-6, 1 - 1e-6)
   opacity = np.clip(np.log(opacity / (1 - opacity)), -OPACITY_LOGIT_CLAMP, OPACITY_LOGIT_CLAMP)
+  opacity = opacity_from_logit(opacity, e["opacity_form"], e["opacity_eps"])   # (logit: the same array)
   if floor is not None and scale_floor_mode == "add":   # (after the sort: the excess has the axes' order, the floor is per Gaussian)
     scales = np.maximum(scales - floor, FLOOR_ADD_EPS * floor)
   scale = np.log(np.maximum(scales, 1e-8))
   color = (take("gaussian_colors") - 0.5) / SH_C0
 
+  values = np.concatenate([opacity[:, None], scale, quat, color, offset], axis=-1).astype(np.float32)   # (N, CHANNELS)
+  if empty_opacity is not None and len(li):
+    empty = take("gaussian_opacities").reshape(-1) < float(empty_opacity)
+    if empty.any():
+      z = source["xyz_cam"].numpy()[li[empty], yi[empty], xi[empty], 2]
+      footprint = z / float(source["K_depth"][0, 0])
+      if empty_form in ("floor", "floor_size"):   # exactly the floor at the point's depth (the size the floor itself is: scale_floor_px of it)
+        footprint = float(scale_floor_px) * footprint
+      if floor is not None:   # as the fitted axes: max -> raised to the floor; add -> the channel is the excess over it
+        f = floor[empty, 0]
+        footprint = np.maximum(footprint, f) if scale_floor_mode == "max" else np.maximum(footprint - f, FLOOR_ADD_EPS * f)
+      values[empty] = empty_gaussian_rows(footprint, float(empty_opacity), empty_form)
+  if rows:
+    return values                                                    # (N, CHANNELS)
   x0 = np.zeros((CHANNELS,) + valid.shape, np.float32)
-  x0[:, li, yi, xi] = np.concatenate([opacity[:, None], scale, quat, color, offset], axis=-1).astype(np.float32).T
+  x0[:, li, yi, xi] = values.T
   return x0                                                          # (CHANNELS, L, H, W)
+
+
+def empty_gaussian_rows(footprint, empty_opacity, empty_form="footprint"):
+  """(N, CHANNELS) raw x0 rows of the canonical empty Gaussian (encode_grid's empty_opacity) at N slots with these footprints (the
+  scale per axis, world units): opacity empty_opacity / 2 (logit), log-scale log(footprint) on all 3 axes, quaternion (1, 0, 0, 0),
+  SH0 0 (colour 0.5), offset 0. empty_form floor: the opacity logit at -OPACITY_LOGIT_CLAMP instead (floor_size: as footprint)."""
+  o = 0.5 * empty_opacity
+  rows = np.zeros((len(footprint), CHANNELS), np.float32)
+  rows[:, 0] = -OPACITY_LOGIT_CLAMP if empty_form == "floor" else np.log(o / (1 - o))
+  rows[:, X0_SLICES["scale"]] = np.log(np.maximum(footprint, 1e-8))[:, None]
+  rows[:, X0_SLICES["rotation"].start] = 1.0
+  return rows
 
 
 SCALE, ROTATION, OFFSET = X0_SLICES["scale"], X0_SLICES["rotation"], X0_SLICES["offset"]
@@ -280,7 +362,7 @@ def matrix_to_quat(R):
 
 
 def format_projection(mean, std, hit, anchor_z, fx, scale_sort=False, scale_floor_px=None, scale_order=None, rot_form="keep",
-                      scale_floor_mode="max", quat="unit"):
+                      scale_floor_mode="max", quat="unit", empty_opacity=None, empty_form="footprint"):
   """A function on normalized x0 predictions (B, L, CHANNELS, H, W) that puts the valid slots' Gaussians into the training grids'
   format (encode_grid with this encoding): the scale axes ordered largest -> smallest (the rotation permuted to match, as
   sort_scale_axes), every axis at least scale_floor_px pixel footprints, the rotation a unit quaternion with w >= 0. For the sampler's
@@ -296,6 +378,8 @@ def format_projection(mean, std, hit, anchor_z, fx, scale_sort=False, scale_floo
     raise ValueError(f"format_projection: quat must be unit or keep, got {quat!r}")
   if quat == "keep" and rot_form == "canonical":
     raise NotImplementedError("format_projection: quat=keep with rot_form canonical")
+  if rot_form == "bk":   # (its w >= 0 / sort would re-canonicalize the predicted versions)
+    raise NotImplementedError("format_projection: rot_form bk")
   if scale_order is not None:
     scale_sort = scale_order == "sorted"
   sc, ro = SCALE, ROTATION   # the scale and rotation channels
@@ -339,7 +423,7 @@ def format_projection(mean, std, hit, anchor_z, fx, scale_sort=False, scale_floo
 DECODE_CLAMPS = ("channel", "scale")
 
 
-def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None):
+def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None, opacity_form="logit", opacity_eps=0.02):
   """Normalized x0 (B, L, CHANNELS, H, W) -> the Gaussian dict flatten_gaussians reads (gs_decoder.activate_gaussians' layout).
   lo / hi (CHANNELS,): the range of every channel in the training grids (an unbounded exp(scale) of a half-trained sampler would
   otherwise become a scene-sized Gaussian). clamp (diffusion.decode_clamp): channel = every channel clamped into its own range;
@@ -347,7 +431,8 @@ def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None):
   per-axis range would cut an axis written into the "wrong" channel), every other channel unclamped (as gs_decoder's head).
   A clamped value has no gradient. floor (scale_floor_mode add; GSDiffusionModel.floor_context): {"px": scale_floor_px, "anchor_z"
   (B, L, H, W), "fx" (B,)}: scale = floor + exp(channel), the floor scale_floor_px pixel footprints at the Gaussian's mean depth
-  (anchor + offset z, as encode_grid's), raw_scale its log."""
+  (anchor + offset z, as encode_grid's), raw_scale its log. opacity_form / opacity_eps (diffusion.scale_encoding's): the opacity
+  channel's form, decoded after the clamp (gaussians.opacity_decode; logit: sigmoid, as always)."""
   raw = x0 * std[None, None, :, None, None] + mean[None, None, :, None, None]
   if lo is not None:
     if clamp == "scale":
@@ -364,7 +449,7 @@ def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None):
     size = size + float(floor["px"]) * z.clamp_min(1e-3) / floor["fx"].to(raw)[:, None, None, None, None]
     scale = torch.log(size)
   return {
-    "opacity": torch.sigmoid(opacity),
+    "opacity": opacity_decode(opacity, opacity_form, opacity_eps),
     "raw_scale": scale,
     "scale": size,
     "rotation": F.normalize(rotation + 1e-6, dim=2),
@@ -378,11 +463,21 @@ def decode_x0(x0, mean, std, lo=None, hi=None, clamp="channel", floor=None):
 # ---------------------------------------------------------------------------
 
 def build_grid_index(grids_dir, source_h5=None):
-  """{row of the render h5 of the grid's source view: path}, and the render h5 the grids were fit from (the grids' own attribute,
-  a path on the machine that fit them; source_h5 overrides it, for another machine)."""
+  """{row of the render h5 of the grid's source view: the grid}, and the render h5 the grids were fit from (the grids' own attribute,
+  a path on the machine that fit them; source_h5 overrides it, for another machine). grids_dir: a directory of grid files (the
+  values: their paths) or a packed file (grid_io, pack_grids.py; the values: grid_io.GridRef, the index read from the file
+  alone) -- whichever the path points at."""
+  if os.path.isfile(grids_dir):
+    index, source, _ = grid_io.read_packed_index(grids_dir)
+    if not index:
+      raise SystemExit(f"no grids in the packed file {grids_dir!r}")
+    return index, source_h5 or source
   index, sources = {}, set()
   for path in sorted(glob.glob(os.path.join(grids_dir, "*.h5"))):
     with h5py.File(path, "r") as f:
+      if f.attrs.get("layout") == grid_io.PACKED_LAYOUT:
+        raise SystemExit(f"{path}: a packed grids file inside the grids dir {grids_dir!r}: give it as the grids path itself, "
+                         "or move it out")
       index[int(f.attrs["primary_view_row"])] = path
       sources.add(str(f.attrs["source_h5"]))
   if not index:
@@ -390,6 +485,64 @@ def build_grid_index(grids_dir, source_h5=None):
   if len(sources) != 1:
     raise SystemExit(f"the grids in {grids_dir!r} come from several render files: {sorted(sources)}")
   return index, source_h5 or sources.pop()
+
+
+def build_shard_index(shards, out_dir):
+  """data.shards ([{source_h5, grids_dir}, ...]) -> (grid index {corpus row: grid path}, the corpus render file
+  (gs_dataset.render_corpus, in out_dir), its per-shard rows (render_corpus' list, + each shard's grids_dir)). Each shard's grids
+  are indexed as build_grid_index does (source_h5 null: the grids' own attribute), at its rows' offset in the corpus."""
+  per, sources = [], []
+  for k, s in enumerate(shards):
+    if s.get("grids_dir") is None:
+      raise SystemExit(f"data.shards[{k}]: grids_dir is required")
+    index, src = build_grid_index(str(s.grids_dir), None if s.get("source_h5") is None else str(s.source_h5))
+    per.append(index)
+    sources.append(src)
+  corpus, info = gs_dataset.render_corpus(sources, out_dir)
+  grid_index = {}
+  for index, s, spec in zip(per, info, shards):
+    s["grids_dir"] = str(spec.grids_dir)
+    bad = sorted(r for r in index if not 0 <= r < s["rows"])
+    if bad:
+      raise SystemExit(f"{spec.grids_dir}: grids of rows {bad[:5]} outside {s['source_h5']} ({s['rows']} rows)")
+    grid_index.update({s["row_offset"] + r: p for r, p in index.items()})
+  return grid_index, corpus, info
+
+
+def extra_dataset(name, spec, like, encoding, patch_size, out_dir, dead_opacity=None, fill=None):
+  """An extra eval set (extra_sets.<name>) from another render file: max_meshes of its meshes (a random subset by (spec.seed, name);
+  null: all), as sources their views with view number < max_source_view_num (null: all), targets drawn from all of the mesh's
+  other views (the run's data.num_views per volume; kid: kid_selection). The grids of spec.grids_dir give the 'fit' and the
+  oracles; grids_dir null: none (the set has to skip 'fit'). The x0 normalization stays the run's (its training grids). `like`:
+  one of the run's datasets, for the item settings (layers, sizes, num_views). The listing goes to
+  <out_dir>/listing_<name>.h5. (eval_diffusion's extra_sets; train_gs.py's data.extra_val_sets.)"""
+  inner_like = getattr(like, "inner", like)
+  source_h5 = str(spec.source_h5)
+  cat = gs_dataset.render_catalog(source_h5)
+  meshes = sorted(cat.df["mesh_id"].unique().to_list())
+  if spec.get("max_meshes") is not None and int(spec.max_meshes) < len(meshes):
+    rng = np.random.default_rng([int(spec.get("seed", 0)), *map(ord, name)])
+    meshes = sorted(rng.choice(meshes, int(spec.max_meshes), replace=False).tolist())
+  cat = cat.filter(pl.col("mesh_id").is_in(meshes))
+  src = cat if spec.get("max_source_view_num") is None else cat.filter(pl.col("view_num") < int(spec.max_source_view_num))
+  rows = sorted(src.df["view_idx"].to_list())
+  grid_index = None
+  if spec.get("grids_dir") is not None:
+    grid_index, _ = build_grid_index(str(spec.grids_dir), source_h5)
+    check_grids(grid_index, int(inner_like.image_size), int(patch_size), int(inner_like.num_layers))
+    missing = sorted(set(rows) - set(grid_index))
+    if missing:
+      raise SystemExit(f"extra set {name}: source views (rows) {missing[:5]}... have no grid in {spec.grids_dir!r} (max_source_view_num)")
+  listing = make_listing({r: None for r in rows}, source_h5, os.path.join(out_dir, f"listing_{name}.h5"))
+  ds = gs_dataset.WTFeatureDataset(
+    listing, cat, num_layers=inner_like.num_layers, num_views=inner_like.num_views,
+    allow_source_as_target=inner_like.allow_source_as_target, depth_size=inner_like.depth_size, image_size=inner_like.image_size,
+    read_features=inner_like.read_features)
+  if grid_index is None:
+    return ds
+  ds = GridTargetDataset(ds, grid_index, encoding, seeded=True, dead_opacity=dead_opacity, fill=fill)
+  ds.seed_targets = False
+  return ds
 
 
 def check_grids(grid_index, image_size, patch_size, num_layers):
@@ -416,6 +569,17 @@ def make_listing(grid_index, source_h5, out_path):
   return out_path
 
 
+# Training-loop speed-ups (conf/speedups/): a config without the group (saved before it existed: old runs resumed, eval_diffusion,
+# tests' own configs) has these, = conf/speedups/all.yaml -- all seven on (speedups=none: the code before them, each switch off).
+SPEEDUP_DEFAULTS = {"fused_adamw": True, "batched_photom": True, "checkpoint_mid": False, "foreach_ema": True, "clock_sync": "events",
+                    "fast_loss_parts": True, "sparse_x0": True}
+
+
+def speedup(cfg, name):
+  """cfg.speedups.<name> (bla/speedups/PLAN.md items 1-7, conf/speedups/); without the key: SPEEDUP_DEFAULTS (all on)."""
+  return OmegaConf.select(cfg, f"speedups.{name}", default=SPEEDUP_DEFAULTS[name])
+
+
 SHUFFLE_TARGETS = ("shuffled", "canonical")
 
 
@@ -423,11 +587,27 @@ class GridTargetDataset(Dataset):
   """Wraps a dataset of render items (gs_dataset.WTFeatureDataset) and adds each item's ground-truth Gaussians, "x0_raw"
   (CHANNELS, L, H, W) (see encode_grid, with `encoding`: its scale_order / scale_floor_px / rot_form), read from the grid file of its source view."""
 
-  def __init__(self, inner, grid_index, encoding=None, seeded=False, augment=None):
+  def __init__(self, inner, grid_index, encoding=None, seeded=False, augment=None, dead_opacity=None, fill=None, point_drop=None):
     """seeded: the random parts of the encoding (scale_order / rot_form random) and the target views are a function of the item's
     source view, the same in every epoch and every run (validation sets); otherwise fresh per call (training). augment: augment_x0's keyword arguments
-    (diffusion.augment), for the training set only; None: none."""
+    (diffusion.augment), for the training set only; None: none. dead_opacity (diffusion.dead_slots unoccupied's threshold; also
+    eval_diffusion's dead_slots_oracle): each item also has "dead" (L, H, W) bool, dead_mask (the valid slots with fitted opacity
+    below it), and the x0 statistics leave those slots out (stats_tag); None: no "dead", the items as before.
+    fill (diffusion.fill, gs_fill; None / off: none): "x0_raw" is the filled grid (gs_fill.fill_x0: the free slots, then the slots
+    without a hit). fill_in_loader False (the training's datasets: train_gs fills on the GPU, in on_after_batch_transfer): the item
+    keeps the unfilled x0 and carries "fill_pending" True and (free slots) "fill_free" (L, H, W) bool for it; the x0 statistics
+    are the filled grids' either way.
+    point_drop (diffusion.point_drop, gs_pointdrop; the training set only): every item carries "point_drop" True (the module removes
+    points on the device, before the fill) and, select dead, "drop_dead" (L, H, W) bool (dead_mask at its opacity_threshold)."""
     self.inner = inner
+    self.point_drop = gs_pointdrop.normalize_point_drop(point_drop)
+    if self.point_drop["mode"] == "on" and dead_opacity is not None:
+      raise ValueError("diffusion.point_drop with diffusion.dead_slots unoccupied: not implemented (refused)")
+    self.fill = gs_fill.normalize_fill(fill)
+    self.fill_in_loader = True
+    if self.fill["mode"] == "on" and dead_opacity is not None:
+      raise ValueError("diffusion.fill with diffusion.dead_slots unoccupied: one or the other")
+    self.dead_opacity = None if dead_opacity is None else float(dead_opacity)
     self.seeded = seeded
     self.seed_targets = seeded   # eval_diffusion turns this off: it seeds the target views itself (its own, older convention)
     augment = dict(augment or {})
@@ -438,8 +618,18 @@ class GridTargetDataset(Dataset):
     if self.shuffle_target not in SHUFFLE_TARGETS:
       raise ValueError(f"augment.slot_shuffle_target must be one of {SHUFFLE_TARGETS}, got {self.shuffle_target!r}")
     self.augment = augment if augment.get("slot_shuffle") else None   # the default: off
+    if self.augment and self.fill["mode"] == "on":
+      raise ValueError("diffusion.fill with diffusion.augment.slot_shuffle: not implemented")
     self.grid_index = grid_index
     self.encoding = normalize_encoding(encoding)
+    if self.augment and self.point_drop["mode"] == "on":
+      raise ValueError("diffusion.point_drop with diffusion.augment.slot_shuffle: refused (the shuffle reads the full point cloud)")
+    if self.augment and self.encoding["rot_form"] == "bk":
+      raise ValueError("rot_form bk with diffusion.augment.slot_shuffle: the shuffled blocks would get new seams (refused)")
+    if (self.point_drop["mode"] == "on" and self.point_drop["rule"] == "repeel" and self.encoding["rot_form"] == "bk"):
+      # (repeel moves a column's deeper Gaussians up a layer: their picks were chosen against their old layer's neighbours)
+      raise ValueError("rot_form bk with diffusion.point_drop.rule=repeel: the moved Gaussians would get new seams (refused; "
+                       "rule=truncate moves nothing)")
     self.volumes = inner.volumes   # the preview code reads the volumes' mesh/view columns
     missing = sorted(set(int(v) for v in inner.volumes.df["view_idx"].to_list()) - set(grid_index))
     if missing:
@@ -449,6 +639,12 @@ class GridTargetDataset(Dataset):
     return len(self.inner)
 
   def __getitem__(self, idx):
+    return self.get(idx)
+
+  def get(self, idx, sparse=False):
+    """The item; sparse (SparseX0Dataset, speedups.sparse_x0): "x0_rows" (N, CHANNELS) float16, the valid slots' values in
+    np.nonzero(hit) order, instead of the dense "x0_raw" (the same values: scatter_x0_rows makes it from them); everything else
+    ("dead", diffusion.fill's "fill_pending" / "fill_free" -- the fill itself then runs on the device, after the scatter) as dense."""
     if self.seed_targets:   # the volume's target views (drawn from Python's global random) a function of the volume; global state kept
       state = random.getstate()
       random.seed(f"val_targets/{int(self.volumes.df['view_idx'][idx])}")
@@ -462,15 +658,95 @@ class GridTargetDataset(Dataset):
     # half precision in transit (dense (14, 6, 504, 504) is 85 MB in float32): the log-scales (|x| < 17), logits, colours and offsets
     # lose < 2% of the channel's std; the model upcasts it
     rng = np.random.default_rng(int(item["source_view"])) if self.seeded else None
-    x0 = encode_grid(grid, item["source"], rng=rng, **self.encoding)
+    if rng is None and "random" in (self.encoding["scale_order"], self.encoding["rot_form"]):
+      # scale_order / rot_form random in training: a fresh stream per call from torch's RNG (seeded per dataloader worker from the
+      # run's seed, as augment's), so train_seed makes such a run reproducible (no draw at all for the other encodings)
+      rng = np.random.default_rng(int(torch.randint(2 ** 62, ())))
+    pick = grid_picks(grid, self.grid_index[item["source_view"]], self.encoding)
+    if sparse:
+      if self.augment:
+        raise ValueError("speedups.sparse_x0: not with diffusion.augment.slot_shuffle (it moves values between slots densely)")
+      if self.fill["mode"] == "on" and self.fill_in_loader:   # the filled x0 has values outside the hit slots: not rows
+        raise ValueError("speedups.sparse_x0 with diffusion.fill: only with the fill on the device (fill_in_loader False)")
+      item["x0_rows"] = torch.from_numpy(encode_grid(grid, item["source"], rng=rng, rows=True, rot_pick=pick, **self.encoding)).half()
+      x0 = None
+    else:
+      x0 = encode_grid(grid, item["source"], rng=rng, rot_pick=pick, **self.encoding)
+    if self.fill["mode"] == "on":   # diffusion.fill: the free slots, then the slots without a hit (gs_fill)
+      ref = self.grid_index[item["source_view"]]
+      if self.fill_in_loader:
+        x0 = gs_fill.apply_fill(x0, grid, item["source"]["hit"].numpy(), self.fill, ref, align=gs_fill.quat_align(self.encoding),
+                                off=gs_fill.off_value(self.encoding))
+      else:
+        item["fill_pending"] = True
+        free = gs_fill.free_dense(grid, self.fill, ref)
+        if free is not None:
+          item["fill_free"] = torch.from_numpy(free)
     if self.augment:   # a fresh stream per call: torch's RNG is seeded per dataloader worker
       shuffled = augment_x0(x0, item["source"], np.random.default_rng(int(torch.randint(2 ** 62, ()))), **self.augment)
       if self.shuffle_target == "canonical":
         item["x0_input_raw"] = torch.from_numpy(shuffled).half()
       else:
         x0 = shuffled
-    item["x0_raw"] = torch.from_numpy(x0).half()
+    if x0 is not None:
+      item["x0_raw"] = torch.from_numpy(x0).half()
+    if self.dead_opacity is not None:
+      item["dead"] = torch.from_numpy(dead_mask(grid, self.dead_opacity))
+    if self.point_drop["mode"] == "on":
+      item["point_drop"] = True
+      if self.point_drop["select"] == "dead":
+        item["drop_dead"] = torch.from_numpy(dead_mask(grid, self.point_drop["opacity_threshold"]))
     return item
+
+
+def grid_picks(grid, ref, encoding):
+  """rot_form bk: the grid's picks (gs_rotfix.read_picks; ref its GridRef); any other rot_form: None."""
+  if encoding["rot_form"] != "bk":
+    return None
+  return gs_rotfix.read_picks(ref, encoding, len(grid.idx[0]))
+
+
+class SparseX0Dataset(Dataset):
+  """speedups.sparse_x0: a GridTargetDataset's items with x0 as its valid rows ("x0_rows", GridTargetDataset.get(sparse=True)) -- the
+  training loader's dataset (collate_sparse_x0; the module scatters them on the device, scatter_x0_rows). The wrapped dataset itself
+  (previews, statistics) stays dense."""
+
+  def __init__(self, ds):
+    if not isinstance(ds, GridTargetDataset):
+      raise TypeError(f"SparseX0Dataset wraps a GridTargetDataset, got {type(ds).__name__}")
+    if ds.augment:
+      raise ValueError("speedups.sparse_x0: not with diffusion.augment.slot_shuffle (it moves values between slots densely)")
+    self.ds = ds
+
+  def __len__(self):
+    return len(self.ds)
+
+  def __getitem__(self, idx):
+    return self.ds.get(idx, sparse=True)
+
+
+def collate_sparse_x0(features):
+  """util.collate_with_batch_size for SparseX0Dataset items: their "x0_rows" (N_i, CHANNELS) concatenated (item order) -- one
+  (sum N_i, CHANNELS) tensor -- the rest collated as usual."""
+  from util import collate_with_batch_size
+  rows = [f["x0_rows"] for f in features]
+  batch = collate_with_batch_size([{k: v for k, v in f.items() if k != "x0_rows"} for f in features])
+  batch["x0_rows"] = torch.cat(rows)
+  return batch
+
+
+def scatter_x0_rows(batch):
+  """A collate_sparse_x0 batch (on any device) -> the batch with the dense "x0_raw" (B, CHANNELS, L, H, W) in the rows' dtype, zero
+  at the slots without a hit (GridTargetDataset's dense x0_raw, value for value); other batches unchanged."""
+  if "x0_rows" not in batch:
+    return batch
+  rows = batch.pop("x0_rows")
+  hit = batch["source"]["hit"].to(rows.device)
+  b, l, h, w = hit.shape
+  x0 = torch.zeros(b, CHANNELS, l, h, w, dtype=rows.dtype, device=rows.device)
+  x0.permute(0, 2, 3, 4, 1)[hit] = rows   # boolean-mask order = per item np.nonzero order, items in turn: the rows' order
+  batch["x0_raw"] = x0
+  return batch
 
 
 def encoding_tag(encoding):
@@ -480,42 +756,214 @@ def encoding_tag(encoding):
   parts = parts + ([f"floor{float(e['scale_floor_px']):g}px" + ("add" if e["scale_floor_mode"] == "add" else "")]
                    if e["scale_floor_px"] is not None else [])
   parts += [f"rot{e['rot_form']}"] if e["rot_form"] != "keep" else []
+  parts += [f"empty{float(e['empty_opacity']):g}" + {"footprint": "", "floor": "floor", "floor_size": "floorsize"}[e["empty_form"]]] if e["empty_opacity"] is not None else []
+  parts += {"logit": [], "sqrt": ["opsqrt"], "softlogit": [f"opsoft{e['opacity_eps']:g}"]}[e["opacity_form"]]
   return "_".join(parts)
 
 
-def _grid_moments(dataset, i, path, cache_dir):
-  """(sum, sum of squares, count, min, max) of the x0 channels over the valid slots of volume i; cached per grid file (size + mtime)
-  and per encoding (dataset.encoding: its own subdirectory of cache_dir)."""
-  if cache_dir and encoding_tag(dataset.encoding):
-    cache_dir = os.path.join(cache_dir, encoding_tag(dataset.encoding))
-  st = os.stat(path)
+DEAD_SLOTS_MODES = ("off", "unoccupied")
+DEAD_SLOTS_DEFAULTS = dict(mode="off", opacity=0.01)   # diffusion.dead_slots without the key: off
+
+
+def normalize_dead_slots(d):
+  """diffusion.dead_slots (or a checkpoint's x0_dead_slots; None / missing keys: the defaults, off) -> {"mode", "opacity"}. mode off
+  (YAML's boolean false / null read as off) | unoccupied: the training treats the slots whose FITTED opacity is below `opacity` as
+  slots without a depth-peel hit (dead_mask): noise in the network input, no x0 / rendering loss there (rendered as pruned), and
+  out of the x0 statistics. Sampling is unchanged (the model gets the depth peel's hit mask: it cannot know which slots are dead)."""
+  d = {**DEAD_SLOTS_DEFAULTS, **dict(d or {})}
+  unknown = sorted(set(d) - set(DEAD_SLOTS_DEFAULTS))
+  if unknown:
+    raise ValueError(f"diffusion.dead_slots: unknown keys {unknown}")
+  mode = "off" if d["mode"] in (False, None) else str(d["mode"])
+  if mode not in DEAD_SLOTS_MODES:
+    raise ValueError(f"diffusion.dead_slots.mode must be one of {DEAD_SLOTS_MODES}, got {d['mode']!r}")
+  if not 0 < float(d["opacity"]) < 1:
+    raise ValueError(f"diffusion.dead_slots.opacity must be in (0, 1), got {d['opacity']!r}")
+  return {"mode": mode, "opacity": float(d["opacity"])}
+
+
+def dead_threshold(dead_slots):
+  """The fitted-opacity threshold of diffusion.dead_slots mode unoccupied, else None (off)."""
+  d = normalize_dead_slots(dead_slots)
+  return d["opacity"] if d["mode"] == "unoccupied" else None
+
+
+def dead_mask(grid, threshold):
+  """(L, H, W) bool: the grid's valid slots whose fitted opacity (as stored, unclamped, full precision) is below threshold."""
+  if not isinstance(grid, Grid):
+    grid = Grid.from_dense(grid)
+  out = np.zeros(grid.valid.shape, bool)
+  li, yi, xi = grid.idx
+  out[li, yi, xi] = np.asarray(grid.rows["gaussian_opacities"]).reshape(-1) < float(threshold)
+  return out
+
+
+def stats_tag(dataset):
+  """The x0 moments cache subdirectory of a GridTargetDataset: its encoding's (encoding_tag), + deadunocc<threshold> when its dead
+  slots are left out of the statistics (dead_opacity, diffusion.dead_slots unoccupied)."""
+  tag = encoding_tag(dataset.encoding)
+  thr = getattr(dataset, "dead_opacity", None)
+  fill = gs_fill.fill_tag(getattr(dataset, "fill", None))   # diffusion.fill: its own caches (also nohit only, whose numbers match)
+  return "_".join(p for p in (tag, f"deadunocc{float(thr):g}" if thr is not None else "", fill) if p)
+
+
+MOMENTS_DIR = ".x0_moments"
+
+
+def moments_cache_dir(grid):
+  """The x0 moments cache of a grid (a build_grid_index value): <its grids dir>/.x0_moments for a grid file (the cache of every run
+  so far), <the packed file's dir>/.x0_moments for a packed file's grid (its entries in a subdirectory named after the file:
+  _moments_entry)."""
+  return os.path.join(os.path.dirname(grid.path if isinstance(grid, grid_io.GridRef) else grid), MOMENTS_DIR)
+
+
+def _moments_entry(grid, cache_dir):
+  """(cache file of the grid under cache_dir (None: no cache), stamp): a grid file's <name>.npz, stamped with the file's (size,
+  mtime); a packed file's grid <packed name>/row<R>.npz, stamped with the packed file's (size, mtime) (the file is never modified
+  in place: a repacked file has another mtime, so every entry of the old one is stale)."""
+  packed = isinstance(grid, grid_io.GridRef)
+  st = os.stat(grid.path if packed else grid)
   stamp = np.array([st.st_size, st.st_mtime_ns], np.int64)
-  cache = os.path.join(cache_dir, os.path.basename(path) + ".npz") if cache_dir else None
+  if not cache_dir:
+    return None, stamp
+  name = os.path.join(os.path.basename(grid.path), f"row{grid.row}.npz") if packed else os.path.basename(grid) + ".npz"
+  return os.path.join(cache_dir, name), stamp
+
+
+def moments_side_files(dataset, grid):
+  """The files besides the grid itself that a grid's x0 moments depend on (their (size, mtime) are in the cache entry's "side"
+  stamp, _side_stamp): rot_form bk's picks file (gs_rotfix.picks_path) and diffusion.fill free=importance's importance file of the
+  grid (in fill.masks). Only for grids of packed files (the only ones either works with)."""
+  if not isinstance(grid, grid_io.GridRef):
+    return []
+  out = []
+  if normalize_encoding(getattr(dataset, "encoding", None))["rot_form"] == "bk":
+    out.append(gs_rotfix.picks_path(grid.path))
+  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  if fill["mode"] == "on" and fill["free"] == "importance":
+    out.append(gs_fill.importance_file(fill["masks"], grid.path))
+  return out
+
+
+def _side_stamp(files):
+  """The "side" stamp of a moments cache entry: JSON [[abspath, size, mtime_ns], ...] of moments_side_files ("" when none)."""
+  if not files:
+    return ""
+  return json.dumps([[os.path.abspath(f), int(os.stat(f).st_size), int(os.stat(f).st_mtime_ns)] for f in files])
+
+
+def _side_ok(z, side, files, cache):
+  """Whether a cache entry (its npz z, at path cache) is current for the side files: its "side" stamp equals `side`; an entry
+  written without one (by code from before the side stamp, which only stamps the grid) counts as current when every side file is
+  older than the entry (the entry was computed after the file's last change)."""
+  if not side:
+    return True
+  if "side" in z.files:
+    return str(z["side"]) == side
+  written = os.stat(cache).st_mtime_ns
+  return all(os.stat(f).st_mtime_ns < written for f in files)
+
+
+def _moments_of(x0, hit):
+  """(sum, sum of squares, count, min, max) of x0 (CHANNELS, L, H, W) over hit (L, H, W) bool tensor, float64."""
+  x = torch.as_tensor(x0)[:, hit].double()   # (CHANNELS, valid slots), full precision
+  if x.shape[1]:
+    return (x.sum(1).numpy(), x.square().sum(1).numpy(), x.shape[1], x.amin(1).numpy(), x.amax(1).numpy())
+  # a grid without a Gaussian: no moments (compute_stats raises when no grid has any)
+  return (np.zeros(CHANNELS), np.zeros(CHANNELS), 0, np.full(CHANNELS, np.inf), np.full(CHANNELS, -np.inf))
+
+
+def _save_moments(cache, stamp, moments, side=""):
+  """side: _side_stamp (stored next to the grid's stamp, which stays as it was: older code copies keep reading the entry)."""
+  if cache:
+    try:
+      os.makedirs(os.path.dirname(cache), exist_ok=True)
+      # atomic: written to a temporary name of this process, then renamed over the cache (runs started together on a fresh grids
+      # dir compute the same files at the same time; a reader never sees a partial one)
+      tmp = f"{cache}.{os.getpid()}.tmp.npz"
+      np.savez(tmp, stamp=stamp, s=moments[0], s2=moments[1], n=moments[2], lo=moments[3], hi=moments[4],
+               **({"side": np.array(side)} if side else {}))
+      os.replace(tmp, cache)
+    except OSError:
+      pass   # a read-only grids dir: just recompute next time
+
+
+def finish_moments(p, device):
+  """A deferred _grid_moments (defer=True: diffusion.fill method nearest / mix with free slots, from a DataLoader worker) finished in
+  this process on `device`: the grid's dense x0 from its rows, the free pass filled (gs_fill.fill_x0, as apply_fill does), the
+  moments over the hit slots, cached. -> the moments (the same numbers as _grid_moments without defer)."""
+  li, yi, xi = (torch.from_numpy(np.asarray(a)) for a in p["idx"])
+  x0 = torch.zeros((CHANNELS,) + tuple(p["shape"]), dtype=torch.float32)
+  x0[:, li, yi, xi] = torch.as_tensor(p["rows"]).T
+  hit = torch.zeros(tuple(p["shape"]), dtype=torch.bool)
+  hit[li, yi, xi] = True
+  free = torch.zeros_like(hit)
+  free[li, yi, xi] = torch.as_tensor(p["free_rows"])
+  x0 = gs_fill.fill_x0(x0.to(device), hit, free, nohit=False, method=p["method"], align=p["align"],
+                       mix_alpha=p.get("mix_alpha", 0.5), freed_opacity=p.get("freed_opacity", "off"),
+                       off=p.get("off", gs_fill.OFF_LOGIT)).cpu()
+  moments = _moments_of(x0, hit)
+  _save_moments(p["cache"], p["stamp"], moments, p.get("side", ""))
+  return moments
+
+
+def _grid_moments(dataset, i, path, cache_dir, defer=False):
+  """(sum, sum of squares, count, min, max) of the x0 channels over the valid slots of volume i; cached per grid (a grid file:
+  its size + mtime; a packed file's grid: the packed file's, _moments_entry) and per encoding (dataset.encoding: its own
+  subdirectory of cache_dir). cache_dir may be a function of the grid (moments_cache_dir: each grid's own grids dir / packed file's
+  dir). defer (diffusion.fill method nearest / mix with free slots, in a DataLoader worker): an uncached grid comes back as the dict
+  finish_moments completes on the GPU (its hit rows, slots, free rows: the fill is not done here)."""
+  if callable(cache_dir):
+    cache_dir = cache_dir(path)
+  if cache_dir and stats_tag(dataset):   # (the encoding's tag, + the dead slots' when they are left out)
+    cache_dir = os.path.join(cache_dir, stats_tag(dataset))
+  cache, stamp = _moments_entry(path, cache_dir)
+  side_files = moments_side_files(dataset, path) if cache else []   # (rot_form bk's picks, fill importance's masks)
+  side = _side_stamp(side_files)
   if cache and os.path.exists(cache):
     try:   # (a file another run is replacing right now is complete either way: the writer below is atomic; an unreadable one is
       with np.load(cache) as z:   #  recomputed)
-        if (z["stamp"] == stamp).all():
+        if z["stamp"].shape == stamp.shape and (z["stamp"] == stamp).all() and _side_ok(z, side, side_files, cache):
           return z["s"], z["s2"], int(z["n"]), z["lo"], z["hi"]
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
       pass
   item = dataset.inner[i]
   grid = read_grid(path)
-  x = torch.from_numpy(encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), **dataset.encoding))[:, item["source"]["hit"]].double()   # (CHANNELS, valid slots), full precision
-  if x.shape[1]:
-    moments = (x.sum(1).numpy(), x.square().sum(1).numpy(), x.shape[1], x.amin(1).numpy(), x.amax(1).numpy())
-  else:   # a grid without a Gaussian: no moments (compute_stats raises when no grid has any)
-    moments = (np.zeros(CHANNELS), np.zeros(CHANNELS), 0, np.full(CHANNELS, np.inf), np.full(CHANNELS, -np.inf))
-  if cache:
-    try:
-      os.makedirs(cache_dir, exist_ok=True)
-      # atomic: written to a temporary name of this process, then renamed over the cache (runs started together on a fresh grids
-      # dir compute the same files at the same time; a reader never sees a partial one)
-      tmp = f"{cache}.{os.getpid()}.tmp.npz"
-      np.savez(tmp, stamp=stamp, s=moments[0], s2=moments[1], n=moments[2], lo=moments[3], hi=moments[4])
-      os.replace(tmp, cache)
-    except OSError:
-      pass   # a read-only grids dir: just recompute next time
+  hit = item["source"]["hit"]
+  if getattr(dataset, "dead_opacity", None) is not None:   # diffusion.dead_slots unoccupied: the dead slots are not valid ones here
+    hit = hit & ~torch.from_numpy(dead_mask(grid, dataset.dead_opacity))
+  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  if defer and fill["mode"] == "on" and fill["free"] != "none" and getattr(dataset, "dead_opacity", None) is None:
+    if not torch.equal(hit, torch.from_numpy(grid.valid)):
+      raise ValueError("the grid's layer_valid disagrees with the point cloud's hit mask")
+    rows = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])), rows=True,
+                       rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
+    return {"rows": rows, "idx": grid.idx, "shape": grid.valid.shape, "free_rows": gs_fill.free_rows(grid, fill, path),
+            "method": fill["method"], "mix_alpha": fill["mix_alpha"], "freed_opacity": fill["freed_opacity"],
+            "align": gs_fill.quat_align(dataset.encoding), "off": gs_fill.off_value(dataset.encoding), "cache": cache,
+            "stamp": stamp, "side": side}
+  x0 = encode_grid(grid, item["source"], rng=np.random.default_rng(int(item["source_view"])),
+                   rot_pick=grid_picks(grid, path, dataset.encoding), **dataset.encoding)
+  if fill["mode"] == "on" and fill["free"] != "none":   # diffusion.fill: the freed hit slots' values (nohit alone: no hit slot changes)
+    x0 = gs_fill.apply_fill(x0, grid, hit.numpy(), {**fill, "nohit": False}, path, align=gs_fill.quat_align(dataset.encoding),
+                            off=gs_fill.off_value(dataset.encoding))
+  moments = _moments_of(torch.from_numpy(x0), hit)
+  _save_moments(cache, stamp, moments, side)
   return moments
+
+
+class _MomentsJobs(Dataset):
+  """compute_stats's per-grid moments as a dataset (in order: the totals are the sequential loop's)."""
+
+  def __init__(self, dataset, grid_index, cache_dir, defer=False):
+    self.dataset, self.grid_index, self.cache_dir, self.defer = dataset, grid_index, cache_dir, defer
+
+  def __len__(self):
+    return len(self.dataset)
+
+  def __getitem__(self, i):
+    torch.set_num_threads(1)
+    return _grid_moments(self.dataset, i, self.grid_index[int(self.dataset.volumes.df["view_idx"][i])], self.cache_dir, self.defer)
 
 
 def compute_stats(dataset, grid_index, cache_dir=None):
@@ -530,9 +978,22 @@ def compute_stats(dataset, grid_index, cache_dir=None):
   lo = np.full(CHANNELS, np.inf)
   hi = np.full(CHANNELS, -np.inf)
   count = 0
+  fill = gs_fill.normalize_fill(getattr(dataset, "fill", None))
+  # diffusion.fill method nearest / mix with free slots: the workers encode, this process fills on the GPU (finish_moments; the CPU
+  # jump flooding takes ~10 s a grid)
+  defer = (fill["mode"] == "on" and fill["method"] in ("nearest", "mix") and fill["free"] != "none" and torch.cuda.is_available()
+           and os.environ.get("GSVIAWT_FILL_CPU") != "1")
+  dev = torch.device("cuda") if defer else None
+  if fill["mode"] == "on":   # diffusion.fill: its own (uncached at first) moments, a fill per grid with free slots -- in parallel
+    moments = _MomentsJobs(dataset, grid_index, cache_dir, defer)
+    workers = min(16, os.cpu_count() or 1)
+    it = iter(torch.utils.data.DataLoader(moments, batch_size=None, num_workers=workers, collate_fn=lambda m: m,
+                                          prefetch_factor=4 if workers else None, persistent_workers=False))
+  else:
+    it = (_grid_moments(dataset, i, grid_index[int(dataset.volumes.df["view_idx"][i])], cache_dir) for i in range(len(dataset)))
   try:
-    for i in range(len(dataset)):
-      s, s2, n, lo_i, hi_i = _grid_moments(dataset, i, grid_index[int(dataset.volumes.df["view_idx"][i])], cache_dir)
+    for m in it:
+      s, s2, n, lo_i, hi_i = finish_moments(m, dev) if isinstance(m, dict) else m
       total += s
       total2 += s2
       count += n
@@ -612,6 +1073,18 @@ def token_keep(hit, patch_size, token_drop):
   if token_drop == "empty_except_layer0":
     keep[:, 0] = True
   return keep
+
+
+_DENSE_PACKS = {}
+
+
+def dense_pack(b, l, p, device):
+  """The PackIndex of every token of a (b, l, p) grid (cached per shape and device: it is read-only, and building it costs a
+  nonzero and two host syncs)."""
+  key = (int(b), int(l), int(p), str(torch.device(device)))
+  if key not in _DENSE_PACKS:
+    _DENSE_PACKS[key] = PackIndex(torch.ones(b, l, p, dtype=torch.bool, device=device))
+  return _DENSE_PACKS[key]
 
 
 class PackIndex:
@@ -1060,8 +1533,39 @@ SPLIT_BRANCHES = (
 )
 SPLIT_INDEX = tuple(c for _, chans in SPLIT_BRANCHES for c in chans)   # (16,): the branch outputs' x0 channels, concatenated
 SPLIT_BRANCH_CHANNELS = 4
+# diffusion.split_branches.opacity_in: the branches that predict the opacity (the default: all three of SPLIT_BRANCHES' opacity
+# branches, their mean the merged opacity); a branch without it has 3 channels (its input / readout slot 4 zero-padded / dropped)
+SPLIT_OPACITY_BRANCHES = tuple(n for n, chans in SPLIT_BRANCHES if _O in chans)   # ("offset", "colour", "scale")
 SPLIT_DEFAULTS = dict(enabled=False, dim=1024, num_blocks=9, image_dim=256,   # diffusion.split_branches without the key: off
-                      mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern="joint")
+                      mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern="joint",
+                      opacity_in=SPLIT_OPACITY_BRANCHES, opacity_loss_weight=1.0)
+
+
+def normalize_opacity_in(spec):
+  """diffusion.split_branches.opacity_in (None: the default, every opacity branch) -> a tuple in SPLIT_BRANCHES' order: a
+  non-empty subset of SPLIT_OPACITY_BRANCHES without repeats."""
+  if spec is None:
+    return SPLIT_OPACITY_BRANCHES
+  names = [spec] if isinstance(spec, str) else [str(n) for n in spec]
+  if not names or len(set(names)) != len(names) or set(names) - set(SPLIT_OPACITY_BRANCHES):
+    raise ValueError(f"diffusion.split_branches.opacity_in: a non-empty subset of {list(SPLIT_OPACITY_BRANCHES)} without repeats, "
+                     f"got {spec!r}")
+  return tuple(n for n in SPLIT_OPACITY_BRANCHES if n in names)
+
+
+def split_layout(opacity_in=SPLIT_OPACITY_BRANCHES):
+  """The split head's channel layout for opacity_in (normalized): (index, pad, opacity_names). index: the branch outputs' x0
+  channels, concatenated (SPLIT_INDEX for the default; 14 for opacity_in of one branch); pad (len(index),): each branch output's
+  place among the K * SPLIT_BRANCH_CHANNELS padded patch slots; opacity_names: the opacity predictions' branches, in index order."""
+  index, pad, names = [], [], []
+  for k, (name, chans) in enumerate(SPLIT_BRANCHES):
+    chans = tuple(c for c in chans if c != _O or name in opacity_in)
+    for i, c in enumerate(chans):
+      index.append(c)
+      pad.append(k * SPLIT_BRANCH_CHANNELS + i)
+      if c == _O:
+        names.append(name)
+  return tuple(index), tuple(pad), tuple(names)
 SPLIT_MIDS = ("none", "shared", "merged")
 # the branch blocks' attention kinds: joint = one softmax over every branch's kept tokens of the sample (K^2 N^2 pairs); branch = each
 # branch's tokens over that branch's tokens only (K N^2); patch = the K branch tokens of one kept patch over each other (K^2 per patch)
@@ -1086,8 +1590,10 @@ def split_attn_pattern(spec, n):
 
 def normalize_split_branches(s):
   """diffusion.split_branches (None or missing keys: the defaults, off) -> {"enabled", "dim", "num_blocks", "image_dim", "mid",
-  "in_blocks", "mid_blocks", "mid_dim", "out_blocks", "attn_pattern"} (attn_pattern: the branch blocks' kinds, a list; non-joint
-  kinds only with mid none). mid none: num_blocks branch blocks (in / mid / out_blocks, mid_dim not
+  "in_blocks", "mid_blocks", "mid_dim", "out_blocks", "attn_pattern", "opacity_in"} (attn_pattern: the branch blocks' kinds, a list;
+  non-joint kinds only with mid none; opacity_in: normalize_opacity_in's tuple; opacity_loss_weight: the weight of each opacity
+  branch output in the split x0 loss, whose divisor is then the sum of the channel weights: 1 = the plain mean over the branch
+  outputs; opacity_in [colour] + 3 = the default's form, (13 channels + 3 x the opacity) / 16). mid none: num_blocks branch blocks (in / mid / out_blocks, mid_dim not
   read); shared | merged: in_blocks branch blocks -> mid_blocks middle blocks -> out_blocks branch blocks (num_blocks not read);
   mid_dim: the middle's width (shared: null = dim, must equal it; merged: needed)."""
   s = {**SPLIT_DEFAULTS, **dict(s or {})}
@@ -1117,6 +1623,11 @@ def normalize_split_branches(s):
   out["attn_pattern"] = split_attn_pattern(spec if spec is None or isinstance(spec, str) else list(spec), n_branch)
   if out["mid"] != "none" and set(out["attn_pattern"]) - {"joint"}:
     raise ValueError(f"diffusion.split_branches.attn_pattern: non-joint kinds only with mid none, got {out['attn_pattern']}")
+  spec = s["opacity_in"]
+  out["opacity_in"] = normalize_opacity_in(spec if spec is None or isinstance(spec, str) else list(spec))
+  out["opacity_loss_weight"] = float(s["opacity_loss_weight"])
+  if not out["opacity_loss_weight"] > 0:
+    raise ValueError(f"diffusion.split_branches.opacity_loss_weight must be > 0, got {out['opacity_loss_weight']}")
   return out
 
 
@@ -1217,11 +1728,16 @@ class SplitBranchHead(nn.Module):
   The merged prediction (forward's default) puts every branch's channels in place; the opacity is the MEAN of the three branches'
   normalized opacity predictions (normalized x0 is affine in the logit: the mean of the logits). forward(..., branches=True) also
   returns the branch outputs (B, L, 16, H, W) in SPLIT_INDEX's channel order (each opacity on its own, for the x0 loss).
+  opacity_in (diffusion.split_branches.opacity_in; None: all three): the branches that predict the opacity. A branch without it has
+  3 channels: the weights stay (K, 4 patch^2, ...) / (K, D, 4 patch^2) (the same parameters as the default), its input's 4th slot
+  is zeros and its readout's 4th slot is dropped; the merged opacity is the mean over opacity_in's predictions (one: that one), the
+  branch outputs (B, L, len(self.split_index), H, W) in self.split_index's order (14 channels for one opacity branch). A non-default
+  opacity_in is in the state_dict (buffer "opacity_in_mask"): a checkpoint of another opacity_in is refused on load.
   Runs on packed rows always: pack None = every token kept (the dense case), one code path."""
 
   def __init__(self, feature_dim, num_layers, patch_size=14, dim=1024, num_blocks=9, image_dim=256, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
-               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None):
+               mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None, opacity_in=None):
     super().__init__()
     if mid not in SPLIT_MIDS:
       raise ValueError(f"mid must be one of {SPLIT_MIDS}, got {mid!r}")
@@ -1233,11 +1749,23 @@ class SplitBranchHead(nn.Module):
     self.k, self.dim, self.num_heads = k, int(dim), int(dim) // 64
     self.patch_size, self.channels, self.img_token_scale, self.t_embed_channels = patch_size, CHANNELS, img_token_scale, t_embed_channels
     self.checkpoint_activations = checkpoint_activations
+    self.checkpoint_mid = True   # speedups.checkpoint_mid (set by GSDiffusionModel): False = the middle blocks never checkpointed
     self.noise_dim = SPLIT_BRANCH_CHANNELS * patch_size ** 2
     assert _O == 0 and sorted(set(SPLIT_INDEX)) == list(range(CHANNELS))
-    self._branch_index = list(SPLIT_INDEX)
-    self._opacity_at = tuple(j for j, c in enumerate(SPLIT_INDEX) if c == _O)                  # its 3 places among the 16
-    self._rest_at = tuple(SPLIT_INDEX.index(c) for c in range(1, CHANNELS))                    # channels 1..13's places
+    self.opacity_in = normalize_opacity_in(opacity_in)
+    self.split_index, pad, self.opacity_names = split_layout(self.opacity_in)  # the branch outputs' x0 channels (16 by default)
+    self.padded = len(self.split_index) < k * SPLIT_BRANCH_CHANNELS
+    # the K * 4 patch slots' x0 channels (CHANNELS: a zero channel appended to x_net, a 3-channel branch's 4th slot) and the branch
+    # outputs' places among them
+    slot = [CHANNELS] * (k * SPLIT_BRANCH_CHANNELS)
+    for j, c in zip(pad, self.split_index):
+      slot[j] = c
+    self._branch_index = slot
+    self._out_slots = list(pad)
+    self._opacity_at = tuple(j for j, c in enumerate(self.split_index) if c == _O)             # its places among the branch outputs
+    self._rest_at = tuple(self.split_index.index(c) for c in range(1, CHANNELS))               # channels 1..13's places
+    if self.opacity_in != SPLIT_OPACITY_BRANCHES:   # (the default's state_dict unchanged)
+      self.register_buffer("opacity_in_mask", self._opacity_mask(self.opacity_in))
     self.in_image_w, self.in_image_b = _linear_init(k, feature_dim, image_dim)
     self.in_noise_w, self.in_noise_b = _linear_init(k, self.noise_dim, self.dim - image_dim)
     self.branch_embed = nn.Parameter(0.02 * torch.randn(k, self.dim))
@@ -1284,6 +1812,21 @@ class SplitBranchHead(nn.Module):
       self._rope[key] = (cos.to(device), sin.to(device))
     return self._rope[key]
 
+  @staticmethod
+  def _opacity_mask(opacity_in):
+    return torch.tensor([n in opacity_in for n in SPLIT_OPACITY_BRANCHES], dtype=torch.uint8)
+
+  def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+    """Refuses a state_dict of another opacity_in (its buffer "opacity_in_mask"; none: the default), strict or not: the parameters
+    have the same shapes for every opacity_in."""
+    saved = state_dict.get(prefix + "opacity_in_mask")
+    saved = SPLIT_OPACITY_BRANCHES if saved is None else tuple(
+      n for n, m in zip(SPLIT_OPACITY_BRANCHES, saved.tolist()) if m)
+    if saved != self.opacity_in:
+      raise RuntimeError(f"{prefix or 'SplitBranchHead'}: the checkpoint's diffusion.split_branches.opacity_in is {list(saved)}, "
+                         f"this model's {list(self.opacity_in)} (the same parameter shapes, different heads): use the run's config")
+    super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+
   def adaln(self, t, mid=False):
     """t (B, L) -> (K, B, L, 6, D), fp32 (autocast off, as DiffusionHead.adaln). mid: also the middle's (1, B, L, 6, mid_dim)
     (its own projection of the same shared time embedding)."""
@@ -1295,8 +1838,9 @@ class SplitBranchHead(nn.Module):
         return ad
       return ad, self.mid_time_proj(emb).reshape(1, b, l, 6, self.mid_dim)
 
-  def _run(self, block, *args):
-    if self.checkpoint_activations and torch.is_grad_enabled():
+  def _run(self, block, *args, checkpoint=True):
+    """block(*args), activation-checkpointed with checkpoint_activations (and `checkpoint`) while gradients are on."""
+    if checkpoint and self.checkpoint_activations and torch.is_grad_enabled():
       return torch.utils.checkpoint.checkpoint(block, *args, use_reentrant=False)
     return block(*args)
 
@@ -1319,7 +1863,7 @@ class SplitBranchHead(nn.Module):
       cj, sj, seg_f, seg_b, cu, mx = cos_r, sin_r, pack.frame, pack.b, pack.cu_global, pack.max_global
     for block, cond in zip(self.mid_blocks, self.mid_cond):
       a, seg = (a_frame, seg_f) if cond == "frame" else (a_mean, seg_b)
-      h = self._run(block, h, cj, sj, a, seg, cu, mx)
+      h = self._run(block, h, cj, sj, a, seg, cu, mx, checkpoint=self.checkpoint_mid)
     if self.mid == "shared":
       return h.reshape(t, kk, d).transpose(0, 1)
     return x + _bmm(h.expand(kk, -1, -1), self.unmerge_w, self.unmerge_b).to(x.dtype)
@@ -1331,7 +1875,7 @@ class SplitBranchHead(nn.Module):
 
   def forward(self, feats, x_net, t, pack=None, uncond=None, hit=None, branches=False):
     """DiffusionHead.forward's arguments (hit: unused, accepted for the call's shape). branches: also return the branch outputs
-    (B, L, 16, H, W) (SPLIT_INDEX's channels)."""
+    (B, L, 16, H, W) (self.split_index's channels: SPLIT_INDEX by default, 14 for one opacity branch)."""
     if t.dim() != 2:
       raise ValueError(f"SplitBranchHead: t must be (B, L) (colour_noise joint), got {tuple(t.shape)}")
     b, l, p, _ = feats.shape
@@ -1342,8 +1886,10 @@ class SplitBranchHead(nn.Module):
     else:
       feats = feats * self.img_token_scale
     if pack is None or pack.T == 0:   # every token (nothing kept: the dense graph, a loss of 0 with zero gradients)
-      pack = PackIndex(torch.ones(b, l, p, dtype=torch.bool, device=feats.device))
+      pack = dense_pack(b, l, p, feats.device)
     # each branch's own channels' patch values: (K, B, L, P, 4 py px) -> the kept rows (K, T, 4 patch^2)
+    if self.padded:   # (opacity_in not every branch: a zero channel for the 3-channel branches' 4th slot)
+      x_net = torch.cat([x_net, x_net.new_zeros(x_net[:, :, :1].shape)], dim=2)
     xb = x_net[:, :, self._branch_index].reshape(b, l, self.k, SPLIT_BRANCH_CHANNELS, *x_net.shape[-2:])
     patches = rearrange(xb, "b l k c (h py) (w px) -> b l (h w) k (c py px)", py=self.patch_size, px=self.patch_size)
     rows_f, rows_x = pack.gather(feats), pack.gather(patches).transpose(0, 1)                # (T, F), (K, T, 4 patch^2)
@@ -1381,13 +1927,63 @@ class SplitBranchHead(nn.Module):
     grid = int(round(p ** 0.5))
     y = pack.scatter(y.transpose(0, 1))                                                      # (B, L, P, K, 4 patch^2)
     y = rearrange(y, "b l (h w) k (c py px) -> b l (k c) (h py) (w px)", h=grid, w=grid, py=self.patch_size, px=self.patch_size)
-    # the merged 14 channels: the opacity the mean of its three predictions, every other channel its one branch's
-    merged = torch.cat([y[:, :, list(self._opacity_at)].mean(2, keepdim=True), y[:, :, list(self._rest_at)]], dim=2)
+    if self.padded:   # the 3-channel branches' 4th readout slot dropped
+      y = y[:, :, self._out_slots]
+    # the merged 14 channels: the opacity the mean of its predictions (three by default; one: that one), every other channel its
+    # one branch's
+    opac = y[:, :, list(self._opacity_at)]
+    opac = opac.mean(2, keepdim=True) if len(self._opacity_at) > 1 else opac
+    merged = torch.cat([opac, y[:, :, list(self._rest_at)]], dim=2)
     return (merged, y) if branches else merged
 
 
 COLOUR_SCHEDULE_KINDS = ("first", "power", "lead")
 COLOUR_SCHEDULE_DEFAULT = {"kind": "power", "gamma": 1.0}   # t_c = t_g: colour and geometry together
+
+
+CORRECTOR_PHOTOMS = ("both", "corrector")
+CORRECTOR_DEFAULTS = dict(enabled=False, num_blocks=4, photom="both", residual=False,   # diffusion.corrector without the key: off
+                          split=None)
+CORRECTOR_SPLIT_KEYS = ("in_blocks", "mid_blocks", "out_blocks")   # diffusion.corrector.split (split_branches models): C's layout
+
+
+def normalize_corrector(c):
+  """diffusion.corrector (None or missing keys: the defaults, off) -> {"enabled", "num_blocks", "photom", "residual", "split"}.
+  split: None (a split_branches model's corrector mirrors the denoiser's layout) or {"in_blocks", "mid_blocks", "out_blocks"}
+  (each None = the denoiser's)."""
+  c = {**CORRECTOR_DEFAULTS, **dict(c or {})}
+  unknown = sorted(set(c) - set(CORRECTOR_DEFAULTS))
+  if unknown:
+    raise ValueError(f"diffusion.corrector: unknown keys {unknown}")
+  split = None
+  if c["split"] is not None:
+    split = dict(c["split"])
+    bad = sorted(set(split) - set(CORRECTOR_SPLIT_KEYS))
+    if bad:
+      raise ValueError(f"diffusion.corrector.split: unknown keys {bad} (known: {CORRECTOR_SPLIT_KEYS})")
+    split = {k: None if split.get(k) is None else int(split[k]) for k in CORRECTOR_SPLIT_KEYS}
+    if any(v is not None and v < 0 for v in split.values()) or (split["mid_blocks"] is not None and split["mid_blocks"] < 1):
+      raise ValueError(f"diffusion.corrector.split: needs in_blocks, out_blocks >= 0 and mid_blocks >= 1, got {split}")
+  if c["photom"] not in CORRECTOR_PHOTOMS:
+    raise ValueError(f"diffusion.corrector.photom must be one of {CORRECTOR_PHOTOMS}, got {c['photom']!r}")
+  if int(c["num_blocks"]) < 1:
+    raise ValueError(f"diffusion.corrector.num_blocks must be >= 1, got {c['num_blocks']}")
+  return {"enabled": bool(c["enabled"]), "num_blocks": int(c["num_blocks"]), "photom": str(c["photom"]),
+          "residual": bool(c["residual"]), "split": split}
+
+
+def corrector_split_layout(split, layout):
+  """A split_branches model's corrector (SplitBranchHead) keyword arguments for its layout: split = the denoiser's normalized
+  diffusion.split_branches, layout = diffusion.corrector.split (None: the denoiser's layout; a key None: the denoiser's value).
+  mid none: only the mirrored layout (num_blocks, attn_pattern: the denoiser's); shared | merged: in_blocks / mid_blocks /
+  out_blocks of layout, mid / mid_dim the denoiser's, every branch block joint."""
+  if split["mid"] == "none":
+    if layout is not None:
+      raise SystemExit("diffusion.corrector.split: only with split_branches.mid shared | merged (mid none: the corrector mirrors "
+                       "the denoiser's num_blocks / attn_pattern, corrector.split null)")
+    return {"num_blocks": split["num_blocks"], "attn_pattern": split["attn_pattern"]}
+  out = {k: split[k] if layout is None or layout[k] is None else layout[k] for k in CORRECTOR_SPLIT_KEYS}
+  return {"mid": split["mid"], "mid_dim": split["mid_dim"], **out}
 
 
 def normalize_colour_schedule(cs):
@@ -1445,13 +2041,19 @@ class GSDiffusionModel(nn.Module):
   phase = 1   # diffusion.schedule.phase (set in __init__)
   decode_clamp = "channel"   # diffusion.decode_clamp (set in __init__)
   floor_add_px = None        # diffusion.scale_encoding.scale_floor_px with scale_floor_mode add (set in __init__): the decode adds it
+  opacity_form = "logit"     # diffusion.scale_encoding.opacity_form / opacity_eps (set in __init__): the decode inverts it
+  opacity_eps = 0.02
   token_drop = "none"        # diffusion.token_drop (set in __init__)
+  fill_nohit = False         # diffusion.fill nohit (set in __init__)
+  fill_loss_hit = False      # diffusion.fill loss hit: the x0 loss over the hit slots only (the filled ones input only)
+  fill_const = False         # diffusion.fill method const: the no-hit targets 0 (normalized), not a fill of the data
   cond_dropout_p = 0.0       # diffusion.cond_dropout.p (set in __init__): 0 = never dropped, nothing drawn
   guidance = GUIDANCE_DEFAULTS   # diffusion.cfg, normalized (set in __init__): scale 1 = conditional only, one forward per step
   colour_noise = {"mode": "joint", "draw": "cond_uniform"}   # diffusion.colour_noise, normalized (set in __init__)
   colour_separate = False        # colour_noise mode separate (set in __init__)
   mask_attn = "none"             # diffusion.mask_attn.mode (set in __init__): not none = the head is given the hit mask
   split_branches = False         # diffusion.split_branches.enabled (set in __init__): the head is a SplitBranchHead
+  fast_parts = False             # speedups.fast_loss_parts (set in __init__): training_loss's loss and parts from small sums
 
   def __init__(self, cfg, stats):
     super().__init__()
@@ -1473,6 +2075,16 @@ class GSDiffusionModel(nn.Module):
     self.backbone = hydra.utils.instantiate(cfg.model.backbone)
     split = normalize_split_branches(d.get("split_branches"))   # (configs without the key: off, the single trunk)
     self.split_branches = split["enabled"]
+    # the split heads' (denoiser's and corrector's) branch outputs: their x0 channels (SPLIT_INDEX by default; opacity_in of one
+    # branch: 14) and the opacity predictions' places among them with their loss parts' names ("opacity_<branch>")
+    self.split_index, _, names = split_layout(split["opacity_in"])
+    self.split_opacity_parts = tuple((j, f"opacity_{n}") for j, n in zip(
+      (j for j, c in enumerate(self.split_index) if c == _O), names))
+    # split_branches.opacity_loss_weight != 1: the split x0 loss's per-channel weights (C_br,) and their sum (the divisor); None: 1
+    w = split["opacity_loss_weight"]
+    # (a non-persistent buffer: on the model's device, no copy per loss call; not in the state dict, so checkpoints are unchanged)
+    self.register_buffer("split_loss_w", None if w == 1.0 else torch.tensor([w if c == _O else 1.0 for c in self.split_index]),
+                         persistent=False)
     if self.split_branches:
       bad = {k: v for k, v in (("attention", str(d.get("attention", "frame_ray_global"))), ("film", str(d.get("film", "frame"))),
                                ("readout", str(d.get("readout", "linear"))), ("mask_attn.mode", self.mask_attn),
@@ -1488,7 +2100,7 @@ class GSDiffusionModel(nn.Module):
         image_dim=split["image_dim"], img_token_scale=float(d.img_token_scale),
         checkpoint_activations=bool(d.get("checkpoint_activations", False)),
         layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
-        attn_pattern=split["attn_pattern"],
+        attn_pattern=split["attn_pattern"], opacity_in=split["opacity_in"],
         **({} if split["mid"] == "none" else {k: split[k] for k in ("mid", "in_blocks", "mid_blocks", "mid_dim", "out_blocks")}))
     else:
       self.head = DiffusionHead(
@@ -1500,6 +2112,41 @@ class GSDiffusionModel(nn.Module):
         attention=str(d.get("attention", "frame_ray_global")),   # (configs without the key: the frame/ray/global pattern)
         film=str(d.get("film", "frame")),   # (configs without the key: the FiLM at the frame positions only)
         colour_separate=self.colour_separate, mask_attn=mask_attn)
+    self.corrector_cfg = normalize_corrector(d.get("corrector"))   # (configs without the key: off, no parameter, bit for bit)
+    if self.corrector_cfg["enabled"]:
+      bad = [k for k, v in (("colour_noise separate", self.colour_separate),
+                            ("schedule.fixed_t", d.schedule.get("fixed_t") is not None)) if v]
+      if bad:
+        raise SystemExit(f"diffusion.corrector: not with {bad}")
+      if self.corrector_cfg["split"] is not None and not self.split_branches:
+        raise SystemExit("diffusion.corrector.split: only with diffusion.split_branches (the single trunk's corrector: "
+                         "corrector.num_blocks)")
+      # Correction training (Ahn et al., arXiv 2610.14136): a second head of the same kind (width, conditioning, packing), its own
+      # corrector.num_blocks blocks; its token's values are the denoiser's (detached) x0 prediction instead of the noisy state.
+      # Built last, on a forked CPU RNG: the denoiser's init and the random stream after the model are those without it.
+      if self.split_branches:   # the same SplitBranchHead (widths, mid kind, mid_dim, attention), the layout of corrector.split
+        with torch.random.fork_rng(devices=[]):
+          self.corrector = SplitBranchHead(
+            int(cfg.model.feature_dim), self.num_layers, patch_size=self.patch_size, dim=split["dim"],
+            image_dim=split["image_dim"], img_token_scale=float(d.img_token_scale),
+            checkpoint_activations=bool(d.get("checkpoint_activations", False)),
+            layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
+            opacity_in=split["opacity_in"], **corrector_split_layout(split, self.corrector_cfg["split"]))
+      else:
+        with torch.random.fork_rng(devices=[]):
+          self.corrector = DiffusionHead(
+            int(cfg.model.feature_dim), self.num_layers, patch_size=self.patch_size, dim=d.get("dim"),
+            num_blocks=self.corrector_cfg["num_blocks"], img_token_scale=float(d.img_token_scale),
+            checkpoint_activations=bool(d.get("checkpoint_activations", False)),
+            layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
+            readout=str(d.get("readout", "linear")), in_proj=str(d.get("in_proj", "shared")),
+            in_proj_image_dim=d.get("in_proj_image_dim"), attention=str(d.get("attention", "frame_ray_global")),
+            film=str(d.get("film", "frame")), colour_separate=False, mask_attn=mask_attn)
+    self.fast_parts = bool(speedup(cfg, "fast_loss_parts"))
+    if not bool(speedup(cfg, "checkpoint_mid")):
+      for head in (self.head, getattr(self, "corrector", None)):
+        if isinstance(head, SplitBranchHead):
+          head.checkpoint_mid = False
     mean, std, lo, hi = stats
     self.register_buffer("x0_mean", mean.clone().float())
     self.register_buffer("x0_std", std.clone().float())
@@ -1509,6 +2156,7 @@ class GSDiffusionModel(nn.Module):
     enc = normalize_encoding(dict(d.scale_encoding) if d.get("scale_encoding") is not None else None)
     self.floor_add_px = (float(enc["scale_floor_px"]) if enc["scale_floor_mode"] == "add" and enc["scale_floor_px"] is not None
                          else None)
+    self.opacity_form, self.opacity_eps = enc["opacity_form"], enc["opacity_eps"]   # the x0 opacity channel's form (decode)
     if self.decode_clamp not in DECODE_CLAMPS:
       raise SystemExit(f"diffusion.decode_clamp must be one of {DECODE_CLAMPS}, got {self.decode_clamp!r}")
     fixed_t = d.schedule.get("fixed_t")
@@ -1533,6 +2181,23 @@ class GSDiffusionModel(nn.Module):
     self.token_drop = str(d.get("token_drop", "none"))   # (configs without the key: every token, as before)
     if self.token_drop not in TOKEN_DROPS:
       raise SystemExit(f"diffusion.token_drop must be one of {TOKEN_DROPS}, got {self.token_drop!r}")
+    fill = gs_fill.normalize_fill(dict(d.fill) if d.get("fill") is not None else None)   # diffusion.fill (configs without the key: off)
+    self.fill_nohit = fill["mode"] == "on" and fill["nohit"]
+    self.fill_loss_hit = self.fill_nohit and fill["loss"] == "hit"
+    self.fill_const = self.fill_nohit and fill["method"] == "const"
+    if fill["mode"] == "on" and normalize_dead_slots(dict(d.dead_slots) if d.get("dead_slots") is not None else None)["mode"] != "off":
+      raise SystemExit("diffusion.fill with diffusion.dead_slots unoccupied: one or the other")
+
+  def input_mask(self, hit):
+    """(B, L, H, W) bool: the slots whose network input is the noisy grid (the others: pure noise) and that are in the x0 loss --
+    the hit mask; diffusion.fill nohit: every slot of a token with at least one hit (token_keep empty), the filled slots without a
+    hit included. Sampling feeds those slots' state back the same way."""
+    if not self.fill_nohit:
+      return hit
+    b, l, h, w = hit.shape
+    p = self.patch_size
+    keep = token_keep(hit, p, "empty").reshape(b, l, h // p, 1, w // p, 1)
+    return keep.expand(b, l, h // p, p, w // p, p).reshape(b, l, h, w)
 
   def pack(self, hit):
     """The PackIndex of diffusion.token_drop for this hit mask (B, L, H, W), or None (token_drop none: the dense trunk)."""
@@ -1540,15 +2205,39 @@ class GSDiffusionModel(nn.Module):
       return None
     return PackIndex(token_keep(hit, self.patch_size, self.token_drop))
 
-  def _head(self, feats, x_net, t, pack, uncond=None, hit=None):
-    """self.head, with the pack only when there is one (token_drop none: the head's call exactly as before), the null-condition
-    mask uncond (B,) only when there is one, and the hit mask (B, L, H, W) only with diffusion.mask_attn on."""
+  def _head(self, feats, x_net, t, pack, uncond=None, hit=None, head=None):
+    """self.head (or `head`: the corrector), with the pack only when there is one (token_drop none: the head's call exactly as
+    before), the null-condition mask uncond (B,) only when there is one, and the hit mask (B, L, H, W) only with diffusion.mask_attn
+    on."""
+    head = self.head if head is None else head
     kw = {"hit": hit} if self.mask_attn != "none" else {}
     if uncond is not None:
-      return self.head(feats, x_net, t, pack, uncond=uncond, **kw)
+      return head(feats, x_net, t, pack, uncond=uncond, **kw)
     if kw:
-      return self.head(feats, x_net, t, pack, **kw)
-    return self.head(feats, x_net, t) if pack is None else self.head(feats, x_net, t, pack)
+      return head(feats, x_net, t, pack, **kw)
+    return head(feats, x_net, t) if pack is None else head(feats, x_net, t, pack)
+
+  @property
+  def has_corrector(self):
+    """diffusion.corrector is on: the model has the corrector head (`corrector`)."""
+    return "corrector" in self._modules
+
+  def _correct(self, feats, x0_prev, eps, a, t, pack, uncond=None, hit=None, branches=False):
+    """One corrector call (diffusion.corrector): C(sg(x0_prev), t) -> the corrected x0 prediction (B, L, C, H, W, normalized). Its
+    input is x0_prev (detached: no gradient into what produced it) at the valid slots and the noise eps at the invalid ones -- the
+    slots' handling of the denoiser's input; the same timesteps t, packing, condition and hit mask as the denoiser's call.
+    corrector.residual: x0_prev + the head's output (zero-initialized: the identity at init) instead of the output itself.
+    branches (split_branches models; training_loss): (the merged prediction, the branch outputs (B, L, 16, H, W) in split_index's
+    channel order; residual: x0_prev's channels added to each branch's, so the merged = the mean of the branches' as without)."""
+    x0_prev = x0_prev.detach().to(eps.dtype)
+    x_in = a * x0_prev + (1 - a) * eps
+    if branches:
+      out, out_br = self.corrector(feats, x_in, t, pack, uncond=uncond, branches=True)
+      if self.corrector_cfg["residual"]:
+        return x0_prev + out, x0_prev[:, :, list(self.split_index)] + out_br
+      return out, out_br
+    out = self._head(feats, x_in, t, pack, uncond, hit=hit, head=self.corrector)
+    return x0_prev + out if self.corrector_cfg["residual"] else out
 
   @staticmethod
   def _uncond(condition, b, device):
@@ -1569,7 +2258,7 @@ class GSDiffusionModel(nn.Module):
     condition: True (conditional) | False (unconditional: every sample's image tokens the null) | a (B,) bool tensor (True = that
     sample conditioned). feats: the backbone's features of image, if already computed (then image is not read)."""
     feats = self._feats(image) if feats is None else feats
-    a = hit[:, :, None].to(x_net.dtype)
+    a = self.input_mask(hit)[:, :, None].to(x_net.dtype)
     return self._head(feats, self._net_input(x_net, a), t, self.pack(hit), self._uncond(condition, x_net.shape[0], x_net.device),
                       hit=hit)
 
@@ -1606,6 +2295,13 @@ class GSDiffusionModel(nn.Module):
   def _feats(self, image):
     feats = self.backbone(image)
     return feats.expand(-1, self.num_layers, -1, -1) if feats.shape[1] == 1 else feats
+
+  def targets(self, x0_raw, hit):
+    """normalize(x0_raw), with diffusion.fill method const: 0 at the slots without a hit (each channel's mean)."""
+    x0 = self.normalize(x0_raw)
+    if self.fill_const:
+      x0 = torch.where(hit.to(x0.device, torch.bool)[:, :, None], x0, torch.zeros_like(x0))
+    return x0
 
   def normalize(self, x0_raw):
     """(B, C, L, H, W) raw -> (B, L, C, H, W) normalized."""
@@ -1647,7 +2343,8 @@ class GSDiffusionModel(nn.Module):
       return x_net
     return (1 - a).expand_as(x_net).to(x_net.dtype)
 
-  def training_loss(self, image, hit, x0_raw, seeds=None, return_pred=False, t=None, condition=None, x0_input_raw=None):
+  def training_loss(self, image, hit, x0_raw, seeds=None, return_pred=False, t=None, condition=None, x0_input_raw=None,
+                    corrector=False, dead=None):
     """The masked x0 loss. Returns (loss, parts, counts): parts = per-field and per-t-bucket detached means, counts the number of valid
     slots each is a mean over (a bucket can be empty: it is not a mean then, and must not be logged). seeds: per-volume seeds
     for the timesteps and the noise (validation); None: the global random stream. return_pred: also the prediction x0_hat
@@ -1660,10 +2357,24 @@ class GSDiffusionModel(nn.Module):
     dropout was drawn, parts also holds "cond_drop" (the (B,) bool mask; not a mean: the caller pops it) and the x0 loss over
     the conditioned / dropped samples' valid slots as "cond_kept" / "cond_dropped" (counts: their slots).
     x0_input_raw: the grid the noised input is built from, when it differs from the target x0_raw (augment.slot_shuffle_target
-    canonical: the slot-shuffled grid, same validity mask); None: x0_raw itself."""
+    canonical: the slot-shuffled grid, same validity mask); None: x0_raw itself.
+    corrector (diffusion.corrector models only): also the corrector's loss, appended to the return value as a dict {"loss" (with its
+    graph: into the corrector, and the image features, only), "parts", "counts" (as the denoiser's: per field and t bucket),
+    "x0_hat" (C's prediction, normalized, with its graph)}: C(sg(x0_hat), t) against the same x0 on the same valid slots, with the
+    denoiser's timesteps, noise (at the invalid slots), packing and condition (Correction Training, K_train = 1). split_branches:
+    C's loss has D's form (the branch outputs' 16 channels, each opacity on its own), its parts D's too ("merged", "opacity_<branch>"
+    and the merged prediction's per field / t bucket), "x0_hat" the merged prediction. False: the call, and its random streams, as
+    without a corrector.
+    dead (diffusion.dead_slots unoccupied): (B, L, H, W) bool, hit slots treated as slots without a hit -- the network input there
+    is the noise (as at the invalid slots) and they are in no loss (the x0 loss, its parts, the split form, the corrector's); the
+    token packing (and mask_attn's mask) stay the hit mask's, as when sampling. None: every hit slot, as before.
+    diffusion.fill loss hit: the losses (x0, parts, the corrector's) over the hit slots only (a_loss); the filled no-hit slots of
+    kept tokens are still the network's (and the corrector's) noisy input (a). Otherwise a_loss = a."""
+    if corrector and not self.has_corrector:
+      raise ValueError("training_loss(corrector=True): the model has no corrector (diffusion.corrector.enabled)")
     feats = self._feats(image)
-    x0 = self.normalize(x0_raw)
-    x0_in = x0 if x0_input_raw is None else self.normalize(x0_input_raw)
+    x0 = self.targets(x0_raw, hit)
+    x0_in = x0 if x0_input_raw is None else self.targets(x0_input_raw, hit)
     b, l = x0.shape[:2]
     if seeds is None:
       if t is not None:
@@ -1682,7 +2393,12 @@ class GSDiffusionModel(nn.Module):
     else:
       t_ch = t5 = t[:, :, None, None, None]
       t_head = t
-    a = hit[:, :, None].to(x0.dtype)                                                 # (B, L, 1, H, W): the validity mask
+    live = hit if dead is None else hit & ~dead.to(hit.device, torch.bool)           # dead_slots unoccupied: the dead ones out
+    a_loss = live[:, :, None].to(x0.dtype) if self.fill_loss_hit else None           # diffusion.fill loss hit: the hit slots alone
+    live = self.input_mask(live)                                                     # diffusion.fill nohit: + the filled no-hit slots
+    a = live[:, :, None].to(x0.dtype)                                                # (B, L, 1, H, W): the validity mask
+    if a_loss is None:
+      a_loss = a
     x_net = self._net_input(a * ((1 - t_ch) * x0_in + t_ch * eps) + (1 - a) * eps, a)  # WT Eq. 7: invalid slots see the max noise
     drop = None
     if condition is None:
@@ -1691,44 +2407,167 @@ class GSDiffusionModel(nn.Module):
       uncond = drop
     else:
       uncond = self._uncond(condition, b, x0.device)
-    valid = a.sum().clamp_min(1)
+    if self.fast_parts:   # speedups.fast_loss_parts: the same loss (to rounding; its gradients bit for bit) and parts from sums
+      return self._training_loss_fast(feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss)
+    valid = a_loss.sum().clamp_min(1)
+    pack = self.pack(hit)   # (built once: the denoiser's and the corrector's calls use the same tokens)
     if self.split_branches:   # every branch on its own channels (each opacity on its own): the mean over the 16 predicted channels
-      x0_hat, x0_br = self.head(feats, x_net, t_head, self.pack(hit), uncond=uncond, branches=True)
-      err_br = (x0_br.float() - x0[:, :, list(SPLIT_INDEX)]).square()                 # (B, L, 16, H, W)
-      loss = (err_br * a).sum() / (valid * len(SPLIT_INDEX))
+      idx = self.split_index                                                          # (16 | opacity_in of one branch: 14)
+      x0_hat, x0_br = self.head(feats, x_net, t_head, pack, uncond=uncond, branches=True)
+      err_br = (x0_br.float() - x0[:, :, list(idx)]).square()                         # (B, L, 16, H, W)
+      loss = self._split_loss(err_br * a_loss, valid)
       err = (x0_hat.float() - x0).square()                                            # the merged prediction's: the parts below
     else:
-      x0_hat = self._head(feats, x_net, t_head, self.pack(hit), uncond, hit=hit)
+      x0_hat = self._head(feats, x_net, t_head, pack, uncond, hit=hit)
       err = (x0_hat.float() - x0).square()                                            # (B, L, C, H, W)
-      loss = (err * a).sum() / (valid * CHANNELS)
+      loss = (err * a_loss).sum() / (valid * CHANNELS)
     with torch.no_grad():
       parts, counts = {}, {}
       if self.split_branches:   # the merged prediction's x0 loss (what a single trunk's loss/x0 is) and each branch's opacity
-        parts["merged"] = ((err * a).sum() / (valid * CHANNELS)).detach()
-        counts["merged"] = valid
-        for j, c in enumerate(SPLIT_INDEX):
-          if c == X0_SLICES["opacity"].start:
-            name = f"opacity_{SPLIT_BRANCHES[j // SPLIT_BRANCH_CHANNELS][0]}"
-            parts[name] = ((err_br[:, :, j] * a[:, :, 0]).sum() / valid).detach()
-            counts[name] = valid
+        self._split_parts(err, err_br, a_loss, valid, parts, counts, self.split_opacity_parts)
       if drop is not None:
         parts["cond_drop"] = drop
         for name, sel in (("cond_kept", ~drop), ("cond_dropped", drop)):
-          m = a * sel[:, None, None, None, None].to(a.dtype)
+          m = a_loss * sel[:, None, None, None, None].to(a.dtype)
           counts[name] = m.sum()
           parts[name] = ((err * m).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
-      for name, sl in X0_SLICES.items():
-        dim = sl.stop - sl.start
-        parts[name] = ((err[:, :, sl] * a).sum() / (valid * dim)).detach()
-        counts[name] = valid
-      for lo, hi in ((0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.01)):
-        in_bucket = a * ((t5 >= lo) & (t5 < hi)).to(a.dtype)
-        name = f"t{lo:g}-{min(hi, 1):g}"
-        counts[name] = in_bucket.sum()
-        parts[name] = ((err * in_bucket).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
+      self._x0_parts(err, a_loss, valid, t5, parts, counts)
+      if self.fill_nohit:   # diffusion.fill nohit: the x0 loss over the hit slots alone (comparable to a run without the fill)
+        ah = hit[:, :, None].to(err.dtype)
+        counts["x0_hit"] = ah.sum()
+        parts["x0_hit"] = ((err * ah).sum() / (counts["x0_hit"].clamp_min(1) * CHANNELS)).detach()
+    extra = ()
+    if corrector:
+      if self.split_branches:   # C's loss of D's form: every branch on its own channels, the mean over the 16 predicted channels
+        x0_c, x0_c_br = self._correct(feats, x0_hat, eps, a, t_head, pack, uncond, hit=hit, branches=True)
+        cidx = self.split_index
+        err_c_br = (x0_c_br.float() - x0[:, :, list(cidx)]).square()
+        err_c = (x0_c.float() - x0).square()
+        corr = {"loss": self._split_loss(err_c_br * a_loss, valid), "parts": {}, "counts": {}, "x0_hat": x0_c}
+        with torch.no_grad():
+          self._split_parts(err_c, err_c_br, a_loss, valid, corr["parts"], corr["counts"], self.split_opacity_parts)
+      else:
+        x0_c = self._correct(feats, x0_hat, eps, a, t_head, pack, uncond, hit=hit)
+        err_c = (x0_c.float() - x0).square()
+        corr = {"loss": (err_c * a_loss).sum() / (valid * CHANNELS), "parts": {}, "counts": {}, "x0_hat": x0_c}
+      with torch.no_grad():
+        self._x0_parts(err_c, a_loss, valid, t5, corr["parts"], corr["counts"])
+      extra = (corr,)
     if return_pred:
-      return loss, parts, counts, x0_hat, t
-    return loss, parts, counts
+      return (loss, parts, counts, x0_hat, t) + extra
+    return (loss, parts, counts) + extra
+
+  def _training_loss_fast(self, feats, x0, x_net, a, t_head, t5, uncond, drop, eps, hit, return_pred, t, corrector, a_loss=None):
+    """training_loss after the noising, speedups.fast_loss_parts: every masked sum over the slots done once, per (volume, layer,
+    channel) -- S (B, L, C) of the merged prediction's squared error (no graph), Sbr (B, L, 16) of the branch outputs' (split_branches)
+    -- and the loss and every part (the same keys and counts) from those. The counts are exact (sums of 0/1 under 2^24); the loss
+    and the parts differ from training_loss's full-size sums by rounding only, the loss's gradients not at all (d sum / d slot is
+    the same 1 / count either way). a_loss: the loss mask (diffusion.fill loss hit; None: a, the input mask)."""
+    a_loss = a if a_loss is None else a_loss
+    nbl = a_loss.sum((2, 3, 4))                                                           # (B, L): valid slots per layer
+    valid = nbl.sum().clamp_min(1)
+    tl = t5[:, :, 0, 0, 0]                                                           # (B, L): each layer's bucket t
+    pack = self.pack(hit)
+
+    def losses(pred, pred_br):
+      """(loss with its graph, S (B, L, C) no graph, Sbr (B, L, 16) no graph or None)."""
+      if self.split_branches:
+        idx = self.split_index
+        sbr = ((pred_br.float() - x0[:, :, list(idx)]).square() * a_loss).sum((3, 4))
+        with torch.no_grad():
+          S = ((pred.float() - x0).square() * a_loss).sum((3, 4))
+        return self._split_loss(sbr, valid), S, sbr.detach()
+      sg = ((pred.float() - x0).square() * a_loss).sum((3, 4))
+      return sg.sum() / (valid * CHANNELS), sg.detach(), None
+
+    if self.split_branches:
+      x0_hat, x0_br = self.head(feats, x_net, t_head, pack, uncond=uncond, branches=True)
+    else:
+      x0_hat, x0_br = self._head(feats, x_net, t_head, pack, uncond, hit=hit), None
+    loss, S, Sbr = losses(x0_hat, x0_br)
+    parts, counts = {}, {}
+    with torch.no_grad():
+      self._parts_from_sums(S, Sbr, nbl, valid, tl, parts, counts, drop=drop, opacity_parts=self.split_opacity_parts)
+      if self.fill_nohit:   # diffusion.fill nohit: training_loss's x0_hit (the x0 loss over the hit slots alone), from its own sums
+        ah = hit[:, :, None].to(S.dtype)
+        sh = ((x0_hat.float() - x0).square() * ah).sum((3, 4))                       # (B, L, C)
+        counts["x0_hit"] = ah.sum()
+        parts["x0_hit"] = (sh.sum() / (counts["x0_hit"].clamp_min(1) * CHANNELS)).detach()
+    extra = ()
+    if corrector:
+      if self.split_branches:
+        x0_c, x0_c_br = self._correct(feats, x0_hat, eps, a, t_head, pack, uncond, hit=hit, branches=True)
+      else:
+        x0_c, x0_c_br = self._correct(feats, x0_hat, eps, a, t_head, pack, uncond, hit=hit), None
+      c_loss, c_S, c_Sbr = losses(x0_c, x0_c_br)
+      corr = {"loss": c_loss, "parts": {}, "counts": {}, "x0_hat": x0_c}
+      with torch.no_grad():
+        self._parts_from_sums(c_S, c_Sbr, nbl, valid, tl, corr["parts"], corr["counts"], opacity_parts=self.split_opacity_parts)
+      extra = (corr,)
+    if return_pred:
+      return (loss, parts, counts, x0_hat, t) + extra
+    return (loss, parts, counts) + extra
+
+  def _split_loss(self, e, valid):
+    """The split x0 loss from the masked squared errors e (B, L, C_br, ...) of the branch outputs: their mean over the valid slots and
+    the C_br channels; split_branches.opacity_loss_weight != 1: the opacity channels weighted, divided by the weights' sum."""
+    if self.split_loss_w is None:
+      return e.sum() / (valid * len(self.split_index))
+    w = self.split_loss_w.to(e.device)
+    per = e.sum([d for d in range(e.dim()) if d != 2])                              # (C_br,)
+    return (per * w).sum() / (valid * w.sum())
+
+  @staticmethod
+  def _parts_from_sums(S, Sbr, nbl, valid, tl, parts, counts, drop=None, opacity_parts=None):
+    """_split_parts (Sbr given) + the condition-dropout parts (drop given) + _x0_parts, in that order, from the per-(volume, layer,
+    channel) masked sums S (B, L, C) / Sbr (B, L, 16), the valid slots per layer nbl (B, L) and the layers' t tl (B, L).
+    opacity_parts: the model's split_opacity_parts (needed with Sbr)."""
+    if Sbr is not None:
+      parts["merged"] = (S.sum() / (valid * CHANNELS)).detach()
+      counts["merged"] = valid
+      for j, name in opacity_parts:
+        parts[name] = (Sbr[:, :, j].sum() / valid).detach()
+        counts[name] = valid
+    s_bl = S.sum(2)                                                                  # (B, L)
+    if drop is not None:
+      parts["cond_drop"] = drop
+      for name, sel in (("cond_kept", ~drop), ("cond_dropped", drop)):
+        m = sel[:, None].to(nbl.dtype)
+        counts[name] = (nbl * m).sum()
+        parts[name] = ((s_bl * m).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
+    for name, sl in X0_SLICES.items():
+      parts[name] = (S[:, :, sl].sum() / (valid * (sl.stop - sl.start))).detach()
+      counts[name] = valid
+    for lo, hi in ((0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.01)):
+      m = ((tl >= lo) & (tl < hi)).to(nbl.dtype)
+      name = f"t{lo:g}-{min(hi, 1):g}"
+      counts[name] = (nbl * m).sum()
+      parts[name] = ((s_bl * m).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
+
+  @staticmethod
+  def _split_parts(err, err_br, a, valid, parts, counts, opacity_parts):
+    """training_loss's split_branches parts: the merged prediction's x0 loss ("merged", from err (B, L, C, H, W)) and each branch's
+    own opacity's ("opacity_<branch>" of opacity_parts = the model's split_opacity_parts, from the branch errors err_br (B, L, 16, H, W)), over
+    the valid slots a, into parts / counts."""
+    parts["merged"] = ((err * a).sum() / (valid * CHANNELS)).detach()
+    counts["merged"] = valid
+    for j, name in opacity_parts:
+      parts[name] = ((err_br[:, :, j] * a[:, :, 0]).sum() / valid).detach()
+      counts[name] = valid
+
+  @staticmethod
+  def _x0_parts(err, a, valid, t5, parts, counts):
+    """training_loss's per-field and per-t-bucket means of the squared error err (B, L, C, H, W) over the valid slots a, into
+    parts / counts."""
+    for name, sl in X0_SLICES.items():
+      dim = sl.stop - sl.start
+      parts[name] = ((err[:, :, sl] * a).sum() / (valid * dim)).detach()
+      counts[name] = valid
+    for lo, hi in ((0.0, 0.25), (0.25, 0.5), (0.5, 0.75), (0.75, 1.01)):
+      in_bucket = a * ((t5 >= lo) & (t5 < hi)).to(a.dtype)
+      name = f"t{lo:g}-{min(hi, 1):g}"
+      counts[name] = in_bucket.sum()
+      parts[name] = ((err * in_bucket).sum() / (counts[name].clamp_min(1) * CHANNELS)).detach()
 
   @torch.no_grad()
   def xt_probe(self, image, hit, x0_raw, seeds, ts, gain_delta=0.01):
@@ -1749,7 +2588,7 @@ class GSDiffusionModel(nn.Module):
     t_c = t_g = t (the sampler's power gamma=1 path; err_copy's formula stays exact)."""
     device = image.device
     b, l = hit.shape[:2]
-    x0_all = self.normalize(x0_raw.to(device).float())                               # (B, L, C, H, W)
+    x0_all = self.targets(x0_raw.to(device).float(), hit)                            # (B, L, C, H, W)
     out = {float(t): {k: torch.full((b,), float("nan"), device=device) for k in ("err_model", "err_copy", "gain", "valid")}
            for t in ts}
     fp32 = torch.autocast(device_type=device.type, enabled=False)
@@ -1758,7 +2597,7 @@ class GSDiffusionModel(nn.Module):
       feats = self._feats(image[i:i + 1])
       pack = self.pack(h)
       _, eps = self.eval_noise([seeds[i]], x0.shape, device)
-      a = h[:, :, None].to(x0.dtype)                                                 # (1, L, 1, H, W)
+      a = self.input_mask(h)[:, :, None].to(x0.dtype)                                # (1, L, 1, H, W)
       n = a.sum() * CHANNELS
       for t in ts:
         out[float(t)]["valid"][i] = a.sum()
@@ -1786,7 +2625,8 @@ class GSDiffusionModel(nn.Module):
 
   @torch.no_grad()
   def sample(self, image, hit, seeds=None, steps=None, project=None, floor=None, guidance=None, inject=None, t_min=0.0,
-             lock=None, colour_schedule=None, hidden_shift=None):
+             lock=None, colour_schedule=None, hidden_shift=None, trajectory=None, hidden_shift_grid="visible",
+             visible_steps=None, corrector_k=None):
     """20 Euler steps of the flow from pure noise -> the Gaussian dict. The noise of volume i is a function of seeds[i] (default:
     eval_seed + i): reproducible. Invalid slots stay at the noise. project: applied to every step's x0 prediction before it is used
     (e.g. format_projection; the last step's x0 prediction is the output).
@@ -1813,9 +2653,45 @@ class GSDiffusionModel(nn.Module):
     hidden_shift (alpha, None: lockstep): Modality Forcing's sampling schedule (arXiv 2606.13676, t_depth = f_alpha(t_rgb)) with
     the visible layer 0 as the leading stream: layer 0 follows t = linspace(1, 0) and layers 1.. follow the SD3 shift of it,
     t_h = alpha t / (1 + (alpha - 1) t) (alpha > 1: the occluded layers stay noisier, MF's default alpha 32); each layer takes the exact
-    Euler step with its own dt, the model given the per-layer t; the guidance interval is checked on layer 0's t."""
+    Euler step with its own dt, the model given the per-layer t; the guidance interval is checked on layer 0's t.
+    hidden_shift_grid (with hidden_shift only): which stream's t the steps are uniform in. "visible" (the default, as above): layer 0
+    on t = linspace(1, 0), layers 1.. on f_alpha(t). "hidden" (the flipped schedule): layers 1.. on tau = linspace(1, 0) and layer 0 on
+    the inverse map f_{1/alpha}(tau) = tau / (alpha - (alpha - 1) tau) -- the same (t_visible, t_hidden) path, only the steps are placed
+    uniformly in t_hidden (the visible layer denoises in the first few steps).
+    trajectory (None: nothing extra; an observer only, the sample is the same with or without it): called as
+    trajectory(step=k, t=t_k, x=x_k, x0_hat=x0_hat_k) at every step k = 0 .. steps - 1 with the state the model is given (normalized,
+    (B, L, C, H, W), after inject / lock; k = 0: the pure noise), its per-layer schedule t (L,) (locked layers: the model is given 0)
+    and the model's x0 prediction from it (after project), then once more with k = steps, the final state (the output's normalized
+    x0) and x0_hat=None. The tensors are the sampler's own (not to be modified in place: copy them).
+    corrector_k (K; diffusion.corrector models; None: 1 for a corrector model, 0 otherwise): Correction Training's sampler
+    (Algorithm 2 of arXiv 2610.14136): at EVERY step the denoiser's prediction x0_hat = D(x_t, t) is replaced K times by the
+    corrector's, x0_hat = C(x0_hat, t) (the state x_t, the per-layer t -- hidden_shift / visible_steps / lock's zeros -- and the
+    noise at the invalid slots unchanged between the calls), then project and the usual Euler step use it (the trajectory hook's
+    x0_hat is the corrected one; inject onestep takes the corrected one-step prediction). K = 0: the denoiser alone, exactly. Not
+    with classifier-free guidance (scale != 1)."""
+    if corrector_k is None:
+      corrector_k = 1 if self.has_corrector else 0
+    if int(corrector_k) != corrector_k or corrector_k < 0:
+      raise ValueError(f"corrector_k must be an integer >= 0, got {corrector_k!r}")
+    corrector_k = int(corrector_k)
+    if corrector_k > 0 and not self.has_corrector:
+      raise ValueError(f"corrector_k={corrector_k}: the model has no corrector (diffusion.corrector.enabled)")
+    if trajectory is not None and self.colour_separate:
+      raise ValueError("trajectory: not with a colour_noise separate model")
+    if hidden_shift_grid not in ("visible", "hidden"):
+      raise ValueError(f"hidden_shift_grid must be visible or hidden, got {hidden_shift_grid!r}")
+    if visible_steps is not None:
+      if hidden_shift is not None:
+        raise ValueError("visible_steps: not with hidden_shift (two different per-layer schedules)")
+      if colour_schedule is not None or self.colour_separate:
+        raise ValueError("visible_steps: not with colour_schedule / a colour_noise separate model")
+      if int(visible_steps) != visible_steps or not 1 <= int(visible_steps) <= (steps or self.steps):
+        raise ValueError(f"visible_steps must be an integer in 1 .. steps ({steps or self.steps}), got {visible_steps!r}")
+      visible_steps = int(visible_steps)
     if hidden_shift is not None and (colour_schedule is not None or self.colour_separate):
       raise ValueError("hidden_shift: not with colour_schedule / a colour_noise separate model")
+    if hidden_shift is not None and not float(hidden_shift) > 0:   # (alpha 0: 0/0 = NaN schedules; < 0: meaningless)
+      raise ValueError(f"hidden_shift (alpha) must be > 0, got {hidden_shift!r}")
     if colour_schedule is not None and not self.colour_separate:
       raise ValueError("colour_schedule: only for a diffusion.colour_noise.mode=separate model")
     if self.colour_separate:
@@ -1826,18 +2702,26 @@ class GSDiffusionModel(nn.Module):
     else:
       guidance = normalize_guidance(guidance)
       warn_guidance_without_dropout(guidance, self.cond_dropout_p)
+    if corrector_k > 0 and guidance["scale"] != 1.0:
+      raise ValueError("corrector_k > 0: not with classifier-free guidance (guidance scale != 1)")
     steps = steps or self.steps
     feats = self._feats(image)
     b, l = hit.shape[:2]
     seeds = seeds if seeds is not None else [self.eval_seed + i for i in range(b)]
     _, eps = self.eval_noise(seeds, (b, l, CHANNELS, *hit.shape[-2:]), image.device)
-    a = hit[:, :, None].to(eps.dtype)
+    a = self.input_mask(hit)[:, :, None].to(eps.dtype)
     x = eps
     ts = torch.linspace(1.0, 0.0, steps + 1, device=image.device)
     ts_l = ts[:, None].repeat(1, l)   # (steps + 1, L): every layer's t at every step
     if hidden_shift is not None:
       al = float(hidden_shift)
-      ts_l[:, 1:] = (al * ts / (1 + (al - 1) * ts))[:, None]
+      if hidden_shift_grid == "visible":
+        ts_l[:, 1:] = (al * ts / (1 + (al - 1) * ts))[:, None]
+      else:   # flipped: the occluded layers on the uniform grid, layer 0 on f_{1/alpha}
+        ts_l[:, 0] = ts / (al - (al - 1) * ts)
+    if visible_steps is not None:   # layer 0 linear over the first V steps, then 0 (locked below); layers 1.. on ts
+      ts_l[:, 0] = 0.0
+      ts_l[:visible_steps + 1, 0] = torch.linspace(1.0, 0.0, visible_steps + 1, device=image.device)
     pack = self.pack(hit)   # the same tokens at every step
     if inject is not None:
       inj_x0, fields = inject
@@ -1855,24 +2739,34 @@ class GSDiffusionModel(nn.Module):
       free[list(lock_layers)] = False
       x = torch.where(free[None, :, None, None, None], x, lock_x0.to(x.dtype).expand_as(x))
     for i in range(steps):
-      t = ts[i]
+      t = ts_l[i, 0]   # layer 0's t (the guidance interval's)
       t_l = ts_l[i][None].expand(b, l) if lock is None else torch.where(free[None], ts_l[i][None], torch.zeros_like(t)).expand(b, l)
       t5 = ts_l[i][None, :, None, None, None]   # per layer, for the state updates
-      if inject is not None and inj_x0 is not None:
-        x = torch.where(on, (1 - t5) * inj_x0 + t5 * eps, x)
+      if inject is not None and inj_x0 is not None:   # (not into locked layers: they stay the clean lock x0 the model is told t = 0 for)
+        x = torch.where(on & free[None, :, None, None, None], (1 - t5) * inj_x0 + t5 * eps, x)
       x_net = self._net_input(a * x + (1 - a) * eps, a)
       lo, hi = guidance["interval"]
       if guidance["scale"] != 1.0 and lo <= float(t) <= hi:
         x0_hat = self._guided_x0(feats, x_net, t_l, pack, guidance, hit=hit)
       else:
         x0_hat = self._head(feats, x_net, t_l, pack, hit=hit).float()
+      for _ in range(corrector_k):   # Correction Training: K corrector calls on the raw prediction, x_t and t fixed
+        x0_hat = self._correct(feats, x0_hat, eps, a, t_l, pack, hit=hit).float()
       if project is not None:
         x0_hat = project(x0_hat)
       if inject is not None and inj_x0 is None:   # "onestep": the first (t = 1) prediction is the injected x0 from now on
         inj_x0 = x0_hat.detach().clone()
+      if trajectory is not None:
+        trajectory(step=i, t=ts_l[i], x=x, x0_hat=x0_hat)
       dt = t5 - ts_l[i + 1][None, :, None, None, None]
       x_next = x - dt * (x - x0_hat) / (t5.clamp(min=t_min) if t_min > 0 else t5)
-      x = x_next if lock is None else torch.where(free[None, :, None, None, None], x_next, x)
+      move = free
+      if visible_steps is not None and i >= visible_steps:   # layer 0 finished after step V: kept exactly (its dt is 0, its t 0)
+        move = free.clone()
+        move[0] = False
+      x = x_next if move is free and lock is None else torch.where(move[None, :, None, None, None], x_next, x)
+    if trajectory is not None:
+      trajectory(step=steps, t=ts_l[steps], x=x, x0_hat=None)
     return self.decode(x, floor)
 
   @torch.no_grad()
@@ -1888,7 +2782,7 @@ class GSDiffusionModel(nn.Module):
     b, l = hit.shape[:2]
     seeds = seeds if seeds is not None else [self.eval_seed + i for i in range(b)]
     _, eps = self.eval_noise(seeds, (b, l, CHANNELS, *hit.shape[-2:]), image.device)
-    a = hit[:, :, None].to(eps.dtype)
+    a = self.input_mask(hit)[:, :, None].to(eps.dtype)
     x = eps
     ts_g, ts_c = colour_schedule_ts(cs, steps, device=image.device)
     colour = torch.zeros(CHANNELS, dtype=torch.bool, device=x.device)
@@ -1920,8 +2814,8 @@ class GSDiffusionModel(nn.Module):
       if lock is not None:
         t_l = torch.where(free[None, :, None], t_l, torch.zeros_like(t_l))
       t_ch = torch.where(colour, tc, tg)
-      if inject is not None and inj_x0 is not None:
-        x = torch.where(on, (1 - t_ch) * inj_x0 + t_ch * eps, x)
+      if inject is not None and inj_x0 is not None:   # (not into locked layers, as in sample)
+        x = torch.where(on & free[None, :, None, None, None], (1 - t_ch) * inj_x0 + t_ch * eps, x)
       x_net = self._net_input(a * x + (1 - a) * eps, a)
       lo, hi = guidance["interval"]
       if guidance["scale"] != 1.0 and lo <= float(tg) <= hi:
@@ -1942,13 +2836,15 @@ class GSDiffusionModel(nn.Module):
     """Layer-staged sampling: stages = groups of depth layers (e.g. [[0], [1, 2, 3, 4, 5]]), denoised one group after the other, each
     over `steps` Euler steps. While a group is denoised, the earlier groups are held at their finished (normalized) state and given at
     t = 0, the later groups stay at the sampler's pure noise and are given at t = 1. Same noise (seeds) as sample(). Returns the
-    Gaussian dict of the final state."""
+    Gaussian dict of the final state. Not for a diffusion.corrector model (no corrector_k here)."""
+    if self.has_corrector:
+      raise ValueError("sample_staged: not implemented for a diffusion.corrector model")
     b, l = hit.shape[:2]
     steps = steps or self.steps
     feats = self._feats(image)
     seeds = seeds if seeds is not None else [self.eval_seed + i for i in range(b)]
     _, eps = self.eval_noise(seeds, (b, l, CHANNELS, *hit.shape[-2:]), image.device)
-    a = hit[:, :, None].to(eps.dtype)
+    a = self.input_mask(hit)[:, :, None].to(eps.dtype)
     pack = self.pack(hit)
     x = eps.clone()
     ts = torch.linspace(1.0, 0.0, steps + 1, device=image.device)
@@ -1971,7 +2867,8 @@ class GSDiffusionModel(nn.Module):
     with scale_floor_mode add)."""
     if self.floor_add_px is not None and floor is None:
       raise ValueError("scale_floor_mode add: decode needs the floor context (GSDiffusionModel.floor_context)")
-    return decode_x0(x0.float(), self.x0_mean, self.x0_std, self.x0_lo, self.x0_hi, clamp=self.decode_clamp, floor=floor)
+    return decode_x0(x0.float(), self.x0_mean, self.x0_std, self.x0_lo, self.x0_hi, clamp=self.decode_clamp, floor=floor,
+                     opacity_form=self.opacity_form, opacity_eps=self.opacity_eps)
 
   def forward(self, inputs):
     image, hit, seeds, floor = inputs
@@ -1986,8 +2883,11 @@ class EMAWeights:
   """Exponential moving average of a module's trainable parameters (WT: decay 0.9995 after warmup). The decay ramps up as
   min(decay, (1 + n) / (10 + n)) over the first updates. Lives on the parameters' device, fp32."""
 
-  def __init__(self, module, decay=0.9995):
+  def __init__(self, module, decay=0.9995, foreach=False):
+    """foreach (speedups.foreach_ema): update with two foreach ops over all the tensors instead of a per-tensor loop -- the same
+    mul then add on every element, bit for bit."""
     self.decay = float(decay)
+    self.foreach = bool(foreach)
     self.updates = 0
     self.shadow = {n: p.detach().clone().float() for n, p in module.named_parameters() if p.requires_grad}
     self.stash = {}   # while applied(): the module's own tensors (a checkpoint saved then must hold these, not the average)
@@ -1997,6 +2897,17 @@ class EMAWeights:
     self.updates += 1
     d = min(self.decay, (1 + self.updates) / (10 + self.updates))
     params = dict(module.named_parameters())
+    if self.foreach:
+      shadow, live = [], []
+      for n, s in self.shadow.items():
+        p = params[n]
+        if s.device != p.device:   # the module moved to the GPU after the average was made
+          s = self.shadow[n] = s.to(p.device)
+        shadow.append(s)
+        live.append(p.detach().float())
+      torch._foreach_mul_(shadow, d)
+      torch._foreach_add_(shadow, live, alpha=1 - d)
+      return
     for n, s in self.shadow.items():
       if s.device != params[n].device:   # the module moved to the GPU after the average was made
         s = self.shadow[n] = s.to(params[n].device)

@@ -215,17 +215,69 @@ class TrainClock(pl.Callback):
 
   With max_seconds set, the trainer is asked to stop once that much training time is spent; Lightning
   then still runs its validation, and final.ckpt is written to the trainer's default_root_dir. The
-  elapsed seconds are saved in checkpoints, so a resumed run continues the clock."""
+  elapsed seconds are saved in checkpoints, so a resumed run continues the clock.
 
-  def __init__(self, max_seconds=None):
+  sync (speedups.clock_sync): how a batch's end is found -- "step" (the default): torch.cuda.synchronize at
+  every batch end, the batch's interval from its start to then; "events": no synchronize (the host queues the
+  next batch while the GPU finishes this one): a CUDA event recorded at the batch end, the batch's interval from
+  its start to when the GPU passed that event (its host time from an anchor event, re-anchored by a synchronize
+  every ANCHOR_SECONDS of wall time), and a stretch where two batches' intervals overlap (the host started the
+  next one while the GPU still ran this one) is counted once: the clock is the union of the batches' [start,
+  GPU end] intervals, what "step" measures when nothing overlaps. Until a batch's event has passed, its interval
+  is taken as ending at its host-side end (a lower bound, so the clock never runs backwards); the next batch's
+  host syncs (the loss value) make that one batch at most."""
+
+  ANCHOR_SECONDS = 60.0
+
+  def __init__(self, max_seconds=None, sync="step"):
+    if sync not in ("step", "events"):
+      raise ValueError(f"TrainClock sync must be step or events, got {sync!r}")
     self.max_seconds = None if max_seconds is None else float(max_seconds)
+    self.sync = sync
     self._elapsed = 0.0
     self._start = None   # when the current batch's optimization pass began (None: between batches)
     self._stopped = False
+    # sync events: the batches whose end event has not been seen passed yet, (host start, end event, host end); the end of the
+    # last counted interval (host time); the anchor (host time, event) mapping event times to host times
+    self._pending = []
+    self._last_end = -math.inf
+    self._anchor = None
+
+  def _events(self, pl_module):
+    return self.sync == "events" and pl_module.device.type == "cuda"
+
+  def _set_anchor(self, device):
+    torch.cuda.synchronize(device)
+    ev = torch.cuda.Event(enable_timing=True)
+    ev.record()
+    ev.synchronize()
+    self._anchor = (time.monotonic(), ev)
+
+  def _harvest(self, block=False):
+    """Counts the pending batches whose end event has passed (all of them, waiting for each, with block)."""
+    while self._pending:
+      start, end, host_end = self._pending[0]
+      if block:
+        end.synchronize()
+      elif not end.query():
+        return
+      host0, ev0 = self._anchor
+      gpu_end = max(host0 + ev0.elapsed_time(end) / 1e3, host_end)
+      self._elapsed += max(0.0, gpu_end - max(start, self._last_end))
+      self._last_end = max(self._last_end, gpu_end)
+      self._pending.pop(0)
 
   def seconds(self):
     """Training seconds so far, including the batch in progress."""
-    return self._elapsed + (0.0 if self._start is None else time.monotonic() - self._start)
+    if not self._pending and self._last_end == -math.inf:   # sync step (and events before the first batch end)
+      return self._elapsed + (0.0 if self._start is None else time.monotonic() - self._start)
+    total, cursor = self._elapsed, self._last_end
+    for start, _, host_end in self._pending:   # not passed yet: up to the host-side end (a lower bound)
+      total += max(0.0, host_end - max(start, cursor))
+      cursor = max(cursor, host_end)
+    if self._start is not None:
+      total += max(0.0, time.monotonic() - max(self._start, cursor))
+    return total
 
   def tail(self):
     return TrainClockTail(self)
@@ -238,25 +290,41 @@ class TrainClock(pl.Callback):
       raise RuntimeError("TrainClock must be the first callback and its tail() must come after it, after the other callbacks")
 
   def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
-    # The batch's GPU work is queued asynchronously: without this the CPU only waits for it later (in the
-    # progress bar / logger reading the loss), after the clock has stopped, and the clock misses most of it
-    if pl_module.device.type == "cuda":
-      torch.cuda.synchronize(pl_module.device)
-    self._elapsed = self.seconds()
-    self._start = None
-    if self.max_seconds is not None and self._elapsed >= self.max_seconds:
+    if self._events(pl_module):
+      if self._start is None:
+        return
+      if self._anchor is None or time.monotonic() - self._anchor[0] > self.ANCHOR_SECONDS:
+        self._harvest(block=True)   # (a synchronize anyway: everything queued so far is done)
+        self._set_anchor(pl_module.device)
+      end = torch.cuda.Event(enable_timing=True)
+      end.record()
+      self._pending.append((self._start, end, time.monotonic()))
+      self._start = None
+      self._harvest()
+      elapsed = self.seconds()
+    else:
+      # The batch's GPU work is queued asynchronously: without this the CPU only waits for it later (in the
+      # progress bar / logger reading the loss), after the clock has stopped, and the clock misses most of it
+      if pl_module.device.type == "cuda":
+        torch.cuda.synchronize(pl_module.device)
+      self._elapsed = elapsed = self.seconds()
+      self._start = None
+    if self.max_seconds is not None and elapsed >= self.max_seconds:
       self._stopped = True
       trainer.should_stop = True
 
   def on_train_end(self, trainer, pl_module):
+    self._harvest(block=True)
     if self._stopped:
       trainer.save_checkpoint(os.path.join(trainer.default_root_dir, "final.ckpt"))
 
   def state_dict(self):
+    self._harvest(block=True)   # (sync events: a checkpoint holds the batches counted to their GPU end)
     return {"elapsed": self._elapsed}
 
   def load_state_dict(self, state):
     self._elapsed = state["elapsed"]
+    self._pending, self._last_end = [], -math.inf
 
 
 class TrainClockTail(pl.Callback):

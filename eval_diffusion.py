@@ -27,8 +27,12 @@ colour_schedule / colour_schedules (diffusion.colour_noise separate runs): the s
 or several, each to <out>/cs_<name>/ (steps<N>/ below it as above).
 Writes <out>/views.csv (one row per checkpoint, weights, set, volume, method, target view), <out>/volumes.csv (the same averaged
 over the volume's target views) and <out>/summary.json (mean and standard error over volumes per checkpoint, weights, set, method;
-volumes, not views, are the unit). mean<K> has no depth (an average of renders has no single depth).
+volumes, not views, are the unit; + n_meshes and <metric>_se_mesh, the SE with the volumes clustered by mesh -- the honest one when
+a set has several volumes per mesh; its "notes" say so). KID with max_volumes: max_volumes is a subset of the MESHES (one volume per
+mesh first), e.g. 100 of ~400 for the s1345 val_views_* sets -- printed, recorded in kid_features.npz's meta; report it. mean<K> has no depth (an average of renders has no single depth).
 extra_sets: more eval sets from other render files (extra_dataset: e.g. unseen meshes), the x0 normalization still the run's.
+A data.shards run (train_gs.py: several render files as one corpus) is rebuilt as it trained (its corpus file goes to <out>); the
+run's data.extra_val_sets (training-time validation sets) are dropped here: give them as extra_sets.
 skip_methods (and extra_sets.<name>.skip_methods): leave out fit / onestep (e.g. a set without grids has no fit).
 kid (kid.enabled): the sets (val_sets; null: val_views_sval, val_views_strain and the extra sets) become one volume per mesh with
 kid.views_per_mesh fixed target views (kid_selection: a function of kid.seed, set and mesh only); the noise base is kid.noise_seed
@@ -42,7 +46,19 @@ Not in conf/eval_diffusion.yaml (so a default eval's summary.json config stays a
                        and the sample's (k = 0) Gaussians as rendered, for rendering elsewhere (e.g. turntables) with the eval's
                        own samples, whatever sampler options made them
   +noise_seed=<k>       the samplers' noise base instead of seed (sample_noise_seed): other noise draws for the same volumes and
-                       target views (those stay on seed); kid.noise_seed, when set, takes precedence; summary.json records it"""
+                       target views (those stay on seed); kid.noise_seed, when set, takes precedence; summary.json records it
+  +save_trajectory=true  per scored volume the sample's whole sampler trajectory (GSDiffusionModel.sample's trajectory hook; only
+                       adds outputs, the sample and every other output are unchanged): <out>/[cs_<name>/][steps<N>/]trajectory/
+                       <set>_<volume>.npz (TrajectoryRecorder.save: the state x_t and the x0 prediction at every step, normalized,
+                       on the hit slots), <set>_<volume>_gaussians.npz (save_gaussians: "sample" = the eval's sample, "x0_hat_last"
+                       = the last step's x0 prediction decoded) and trajectory/metrics.csv (every METRIC of x_t and of x0_hat
+                       decoded, per step, at the volume's target views, sample 0). +trajectory_dtype: the npz's float dtype
+                       (default float16)
+  +dead_slots_oracle=true  an ORACLE for analysis: the sample's (and onestep's) dead slots -- the volume's fitted Gaussians with
+                       opacity below +dead_slots_oracle_opacity (default: the run's diffusion.dead_slots.opacity, 0.01) -- get opacity 0
+                       at decode, before rendering / KID / save_gaussians (needs the grids, as fit)
+corrector_k (diffusion.corrector runs; null = 1): the corrector calls per sampler step (GSDiffusionModel.sample's; 0 = the denoiser
+alone), for onestep and the samples alike; an error for a run without a corrector."""
 import contextlib as ctl
 import csv
 import json
@@ -60,6 +76,7 @@ from omegaconf import OmegaConf, open_dict
 
 import gs_dataset
 import gs_diffusion as gd
+import gs_fill
 import kid_features
 import train_gs
 from module import DSSIMLoss
@@ -166,45 +183,20 @@ def fixed_targets_dataset(ds, selection):
     allow_source_as_target=False, depth_size=inner.depth_size, image_size=inner.image_size, read_features=inner.read_features)
   if inner is ds:
     return out
-  out = gd.GridTargetDataset(out, ds.grid_index, ds.encoding, seeded=True)
+  out = gd.GridTargetDataset(out, ds.grid_index, ds.encoding, seeded=True, dead_opacity=getattr(ds, "dead_opacity", None),
+                             fill=getattr(ds, "fill", None))
   out.seed_targets = False
   return out
 
 
-def extra_dataset(name, spec, like, encoding, patch_size, out_dir):
-  """An extra eval set (extra_sets.<name>) from another render file: max_meshes of its meshes (a random subset by (spec.seed, name);
-  null: all), as sources their views with view number < max_source_view_num (null: all), targets drawn from all of the mesh's
-  other views (the run's data.num_views per volume; kid: kid_selection). The grids of spec.grids_dir give the 'fit' and the
-  oracles; grids_dir null: none (the set has to skip 'fit'). The x0 normalization stays the run's (its training grids). `like`:
-  one of the run's validation datasets, for the item settings (layers, sizes, num_views). The listing goes to
-  <out_dir>/listing_<name>.h5."""
-  inner_like = getattr(like, "inner", like)
-  source_h5 = str(spec.source_h5)
-  cat = gs_dataset.render_catalog(source_h5)
-  meshes = sorted(cat.df["mesh_id"].unique().to_list())
-  if spec.get("max_meshes") is not None and int(spec.max_meshes) < len(meshes):
-    rng = np.random.default_rng([int(spec.get("seed", 0)), *map(ord, name)])
-    meshes = sorted(rng.choice(meshes, int(spec.max_meshes), replace=False).tolist())
-  cat = cat.filter(pl.col("mesh_id").is_in(meshes))
-  src = cat if spec.get("max_source_view_num") is None else cat.filter(pl.col("view_num") < int(spec.max_source_view_num))
-  rows = sorted(src.df["view_idx"].to_list())
-  grid_index = None
-  if spec.get("grids_dir") is not None:
-    grid_index, _ = gd.build_grid_index(str(spec.grids_dir), source_h5)
-    gd.check_grids(grid_index, int(inner_like.image_size), int(patch_size), int(inner_like.num_layers))
-    missing = sorted(set(rows) - set(grid_index))
-    if missing:
-      raise SystemExit(f"extra set {name}: source views (rows) {missing[:5]}... have no grid in {spec.grids_dir!r} (max_source_view_num)")
-  listing = gd.make_listing({r: None for r in rows}, source_h5, os.path.join(out_dir, f"listing_{name}.h5"))
-  ds = gs_dataset.WTFeatureDataset(
-    listing, cat, num_layers=inner_like.num_layers, num_views=inner_like.num_views,
-    allow_source_as_target=inner_like.allow_source_as_target, depth_size=inner_like.depth_size, image_size=inner_like.image_size,
-    read_features=inner_like.read_features)
-  if grid_index is None:
-    return ds
-  ds = gd.GridTargetDataset(ds, grid_index, encoding, seeded=True)
-  ds.seed_targets = False
-  return ds
+def dead_slots_oracle(g, dead):
+  """+dead_slots_oracle: the decoded Gaussians g (opacity (K, L, 1, H, W)) with opacity 0 at the dead slots (dead (1 or K, L, H, W)
+  bool: the fitted grid's slots under the threshold, GridTargetDataset's "dead"); every other value unchanged."""
+  live = (~dead.to(g["opacity"].device, torch.bool))[:, :, None].to(g["opacity"].dtype)
+  return {**g, "opacity": g["opacity"] * live}
+
+
+extra_dataset = gd.extra_dataset   # (moved to gs_diffusion: train_gs.py's data.extra_val_sets builds its sets with it too)
 
 
 def sample_noise_seed(cfg, kid=None):
@@ -261,8 +253,76 @@ def load_gaussians(path):
     return {m: {k: f[f"{m}_{k}"] for k in GAUSSIAN_KEYS} for m in methods}, int(f["sh_degree"])
 
 
+class TrajectoryRecorder:
+  """+save_trajectory: GSDiffusionModel.sample's trajectory hook for one volume's sample. Keeps the state x_t (k = 0 .. steps) and the
+  x0 prediction (k = 0 .. steps - 1: the one made from x_t[k]) on the hit slots only (the other slots are never seen by the model,
+  which is given the noise there, nor rendered), and scores both decoded (sample 0) with score (the eval's metrics at the volume's
+  target views): rows (step, kind x_t | x0_hat, the metrics). x_t[steps] is the output: its row = the eval's sample."""
+
+  def __init__(self, model, batch, hit, views, device, floor, score):
+    self.model, self.batch, self.views, self.device, self.floor, self.score = model, batch, views, device, floor, score
+    self.sel = hit[0]                                          # (L, H, W): the valid slots (the same for every sample)
+    self.x_t, self.x0_hat, self.t, self.rows = [], [], [], []
+    self.last_x0_hat = None                                    # the last step's x0 prediction, as the sampler had it (B, L, C, H, W)
+
+  def compact(self, x):
+    """(B, L, C, H, W) -> (B, N, C) float32 on the CPU, the slots in np.nonzero order of the hit mask (layer, y, x)."""
+    return x.float().permute(0, 1, 3, 4, 2)[:, self.sel].cpu()
+
+  def __call__(self, step, t, x, x0_hat):
+    self.t.append(t.float().cpu())
+    if x0_hat is not None:
+      self.last_x0_hat = x0_hat
+    for kind, v, keep in (("x_t", x, self.x_t), ("x0_hat", x0_hat, self.x0_hat)):
+      if v is None:
+        continue
+      keep.append(self.compact(v))
+      m = self.score(render(self.model, self.batch, self.model.decode(v[:1], self.floor), self.views, self.device))
+      self.rows.append({"step": int(step), "kind": kind, "t_layer0": float(t[0]),
+                        "t_layers1_5": float(t[1:].mean()) if len(t) > 1 else float("nan"),
+                        **{k: float(m[k].nanmean()) if torch.isfinite(m[k]).any() else float("nan") for k in METRICS}})
+
+  def save(self, path, dtype, meta):
+    """path (.npz): x_t (steps + 1, B, N, C) and x0_hat (steps, B, N, C) in `dtype` (normalized; x0_hat[k] predicted from x_t[k] at
+    t[k]), t (steps + 1, L) float32 (every layer's schedule t of x_t[k]), hit (L, H, W) bool, xyz_cam (N, 3) float32 (the slots'
+    depth-peel anchors: means = xyz_cam + the decoded offset), x0_mean / x0_std / x0_lo / x0_hi (C,) float32 + decode_clamp +
+    opacity_form / opacity_eps (decode:
+    gs_diffusion.decode_x0 of the slots as (1, 1, C, N, 1)), floor_anchor_z (N,) / floor_fx / floor_px (only with a floor), sh_degree,
+    dtype, meta (a JSON string)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    m, sel = self.model, self.sel.cpu()
+    out = {"x_t": torch.stack(self.x_t).numpy().astype(dtype), "x0_hat": torch.stack(self.x0_hat).numpy().astype(dtype),
+           "t": torch.stack(self.t).numpy().astype(np.float32), "hit": sel.numpy(),
+           "xyz_cam": self.batch["source"]["xyz_cam"][0][sel].float().numpy(),
+           **{k: getattr(m, k).float().cpu().numpy() for k in ("x0_mean", "x0_std", "x0_lo", "x0_hi")},
+           "decode_clamp": np.array(m.decode_clamp), "opacity_form": np.array(m.opacity_form),
+           "opacity_eps": np.float64(m.opacity_eps), "sh_degree": np.int64(m.max_sh_degree), "dtype": np.array(str(np.dtype(dtype))),
+           "meta": np.array(json.dumps(meta))}
+    if self.floor is not None:
+      out.update(floor_anchor_z=self.floor["anchor_z"][0].cpu()[sel].numpy(), floor_fx=np.float32(self.floor["fx"][0]),
+                 floor_px=np.float32(self.floor["px"]))
+    np.savez(path, **out)
+
+
+def check_checkpoint_config(ckpt, run, path):
+  """The checkpoint's x0 encoding / dead slots / fill against the run config the eval builds its datasets, input masks and decode
+  from (train_gs.GSLightningModule.on_load_checkpoint's three checks, which load_state_dict skips): a run_config of another run or
+  code copy would otherwise score plausible but wrong numbers. Keys a checkpoint predates mean their defaults, as there."""
+  checks = (("diffusion.scale_encoding", gd.normalize_encoding(ckpt.get("x0_encoding")), train_gs.x0_encoding(run)),
+            ("diffusion.dead_slots", gd.normalize_dead_slots(ckpt.get("x0_dead_slots")), train_gs.dead_slots(run)),
+            ("diffusion.fill", gs_fill.normalize_fill(ckpt.get("x0_fill")), train_gs.x0_fill(run)))
+  for key, saved, now in checks:
+    if saved != now:
+      raise SystemExit(f"{path}: the checkpoint was trained with {key}={saved}, the run config {run.get('output_dirname', '')!s} "
+                       f"has {now}: the eval would use the wrong encoding / masks (wrong run_config or code copy?)")
+
+
 def load_checkpoint(module, path):
   ckpt = torch.load(path, map_location="cpu", weights_only=False)
+  if getattr(module, "cfg", None) is not None:   # (the GSLightningModule's cfg is the run config the eval built everything from)
+    check_checkpoint_config(ckpt, module.cfg, path)
+  train_gs.check_corrector_state(module.model, ckpt["state_dict"], path)   # (a clear message before the generic mismatch below)
+  train_gs.check_opacity_in_state(module.model, ckpt["state_dict"], path)
   missing, unexpected = module.load_state_dict(ckpt["state_dict"], strict=False)
   if missing or unexpected:
     raise SystemExit(f"{path}: state_dict mismatch: missing {missing[:5]}, unexpected {unexpected[:5]}")
@@ -272,14 +332,29 @@ def load_checkpoint(module, path):
   return has_ema
 
 
-@hydra.main(version_base=None, config_path="conf", config_name="eval_diffusion")
-def main(cfg):
-  device = torch.device("cuda")
+def check_eval_args(cfg):
+  """Refusals before any work: hidden_shift alpha <= 0 (0/0 schedules; the sampler raises too, after the setup), and kid with more
+  than one (checkpoint, weights) -- kid_features.npz holds one, kid_compare.py would refuse it after the GPU time."""
+  if cfg.get("hidden_shift") is not None and not float(cfg.hidden_shift) > 0:
+    raise SystemExit(f"hidden_shift (alpha) must be > 0, got {cfg.hidden_shift!r}")
+  kid = cfg.get("kid")
+  if kid is not None and bool(kid.get("enabled", False)) and (len(cfg.checkpoints) > 1 or len(cfg.weights) > 1):
+    raise SystemExit("kid.enabled: one checkpoint and one weights entry per eval (kid_features.npz holds one (checkpoint, weights); "
+                     f"kid_compare.py refuses more), got checkpoints={list(cfg.checkpoints)} weights={list(cfg.weights)}")
+
+
+def load_run_config(cfg):
+  """The run's .hydra config (cfg.run_config), set up for the eval: output_dir = cfg.out, no loader workers, the eval's overrides
+  (grids_dir / source_h5 / val_train / guidance), the run's data.extra_val_sets dropped."""
   run = OmegaConf.load(cfg.run_config)
   os.makedirs(cfg.out, exist_ok=True)
   with open_dict(run):
     run.output_dir = cfg.out                      # listing.h5 goes here, not into the run's own directory
     run.loader.num_workers = 0
+    if run.data.get("shards") and (cfg.grids_dir is not None or cfg.source_h5 is not None):
+      raise SystemExit("a data.shards run: grids_dir / source_h5 overrides do not apply (edit the run config's data.shards instead)")
+    if run.data.get("extra_val_sets"):
+      run.data.extra_val_sets = None              # the run's W&B-only validation sets: an eval's are extra_sets (its own seeding)
     if cfg.grids_dir is not None:
       run.diffusion.grids_dir = cfg.grids_dir
     if cfg.source_h5 is not None:
@@ -290,10 +365,39 @@ def main(cfg):
       run.diffusion.cfg = OmegaConf.merge(run.diffusion.get("cfg") or {}, cfg.guidance)
   if not train_gs.diffusion_enabled(run):
     raise SystemExit("not a diffusion-mode run")
+  return run
+
+
+def eval_datamodule(run, stats=True):
+  """The run's datasets (train_gs.GSDataModule, as it trained; data.shards: its corpus), with this script's own target-view
+  seeding. stats False (every checkpoint a real one: load_checkpoint overwrites the x0 statistics buffers, and refuses a state
+  dict without them): placeholder statistics instead of the pass over the training grids (minutes to hours on a cold cache)."""
   dm = train_gs.GSDataModule(run)
+  dm.stats_from_checkpoint = not stats
   dm.setup()
   for ds in dm.val_datasets.values():   # the target views come from this script's own per-volume seed (random.seed below), as in
     ds.seed_targets = False              # every eval so far -- not the validations' seeding, so evals stay paired across code versions
+  return dm
+
+
+def eval_datasets(cfg, run, dm):
+  """({set: dataset}: the run's validation sets, then cfg.extra_sets (extra_dataset), {extra set: its skip_methods})."""
+  datasets, set_skip = dict(dm.val_datasets), {}
+  for name, spec in (cfg.get("extra_sets") or {}).items():   # extra eval sets from other render files (extra_dataset)
+    if name in datasets:
+      raise SystemExit(f"extra_sets.{name}: the run has a validation set of that name")
+    datasets[name] = extra_dataset(name, spec, next(iter(dm.val_datasets.values())), train_gs.x0_encoding(run), run.model.patch_size,
+                                   cfg.out, fill=train_gs.x0_fill(run))
+    set_skip[name] = set(spec.get("skip_methods") or [])
+  return datasets, set_skip
+
+
+@hydra.main(version_base=None, config_path="conf", config_name="eval_diffusion")
+def main(cfg):
+  device = torch.device("cuda")
+  run = load_run_config(cfg)
+  check_eval_args(cfg)
+  dm = eval_datamodule(run, stats=any(str(c) == "init" for c in cfg.checkpoints))
   module = train_gs.GSLightningModule(run, dm.diffusion_stats).to(device).eval()
   model = module.model
   dssim = DSSIMLoss(reduction="none").to(device)
@@ -317,13 +421,7 @@ def main(cfg):
   outs = {(n, st): d if n is None else os.path.join(cfg.out, f"cs_{n}", os.path.relpath(d, cfg.out))
           for n, _ in schedules for st, d in outs.items()}
   schedule_of = dict(schedules)
-  datasets, set_skip = dict(dm.val_datasets), {}
-  for name, spec in (cfg.get("extra_sets") or {}).items():   # extra eval sets from other render files (extra_dataset)
-    if name in datasets:
-      raise SystemExit(f"extra_sets.{name}: the run has a validation set of that name")
-    datasets[name] = extra_dataset(name, spec, next(iter(dm.val_datasets.values())), train_gs.x0_encoding(run), run.model.patch_size,
-                                   cfg.out)
-    set_skip[name] = set(spec.get("skip_methods") or [])
+  datasets, set_skip = eval_datasets(cfg, run, dm)
   kid = cfg.get("kid")
   kid_on = kid is not None and bool(kid.get("enabled", False))
   if cfg.val_sets is not None:
@@ -336,6 +434,7 @@ def main(cfg):
     if not set(cfg.get("skip_methods") or []) | set_skip.get(name, set()) <= {"fit", "onestep"}:
       raise SystemExit("skip_methods: fit and / or onestep only")
   noise_seed = sample_noise_seed(cfg)
+  kid_meshes = {}   # (kid: every set's meshes; max_volumes then scores a subset of them -- printed, and in the kid meta)
   if kid_on:   # the KID's volumes: one per mesh with fixed target views (kid_selection), features of the sample and the GT
     for name in sets:
       inner = getattr(datasets[name], "inner", datasets[name])
@@ -345,12 +444,40 @@ def main(cfg):
       if counts != [int(kid.views_per_mesh)]:
         print(f"WARNING kid {name}: not {int(kid.views_per_mesh)} target views for every mesh (the set's pool is smaller)", flush=True)
       datasets[name] = fixed_targets_dataset(datasets[name], sel)
+      kid_meshes[name] = len(sel)
     noise_seed = sample_noise_seed(cfg, kid)
     gt_cache = kid_features.GTCache(kid.get("gt_cache"))
     kid_model = kid_features.load_dinov2(kid.get("dinov2_repo"), device)
   kid_rows = {s: [] for s in outs}
   chosen = scored_volumes(cfg, sets, datasets)
+  for name, n in kid_meshes.items():
+    if len(chosen.get(name, ())) < n:
+      print(f"NOTE kid {name}: {len(chosen.get(name, ()))} of its {n} meshes scored (max_volumes {cfg.max_volumes}: a fixed subset, "
+            f"paired across runs with the same split; report it as '{len(chosen.get(name, ()))}-of-{n}-mesh subset')", flush=True)
   save_g = bool(cfg.get("save_gaussians", False))
+  save_traj = bool(cfg.get("save_trajectory", False))
+  if save_traj and (cfg.get("layer_stages") or model.colour_separate):
+    raise SystemExit("save_trajectory: not with layer_stages / a colour_noise separate run")
+  if cfg.get("visible_steps") is not None:   # checked here, before any sampling (GSDiffusionModel.sample raises too)
+    vs = int(cfg.visible_steps)
+    if cfg.get("hidden_shift") is not None or cfg.get("layer_stages") or model.colour_separate:
+      raise SystemExit("visible_steps: not with hidden_shift / layer_stages / a colour_noise separate run")
+    if vs < 1 or any(int(st) < vs for _, st in outs):
+      raise SystemExit(f"visible_steps {vs}: must be >= 1 and <= every sampler step count ({sorted({int(st) for _, st in outs})})")
+  traj_dtype = np.dtype(str(cfg.get("trajectory_dtype", "float16")))
+  traj_rows = {s: [] for s in outs}
+  corr_k = corrector_k(cfg, model)
+  ck = {} if corr_k is None else {"corrector_k": corr_k}   # (no corrector: the sampler calls exactly as before)
+
+  oracle_thr = None
+  if bool(cfg.get("dead_slots_oracle", False)):   # the fitted grid's dead slots: every scored set's items get their "dead" mask
+    oracle_thr = float(cfg.get("dead_slots_oracle_opacity") or train_gs.dead_slots(run)["opacity"])
+    for name in sets:
+      if not isinstance(datasets[name], gd.GridTargetDataset):
+        raise SystemExit(f"dead_slots_oracle: set {name} has no grids (grids_dir null)")
+      datasets[name].dead_opacity = oracle_thr
+    print(f"dead_slots_oracle: the samples' slots with fitted opacity < {oracle_thr:g} get opacity 0", flush=True)
+  oracle = lambda g, b: g if oracle_thr is None else dead_slots_oracle(g, b["dead"])
 
   rows, view_rows = {s: [] for s in outs}, {s: [] for s in outs}
   for ckpt_path in cfg.checkpoints:
@@ -395,8 +522,8 @@ def main(cfg):
               fit_g = model.decode(model.normalize(batch["x0_raw"].to(device).float()), floor)
               once["fit"] = M(render(model, batch, fit_g, views, device))
             if "onestep" not in skip:
-              once["onestep"] = M(render(model, batch, model.sample(image, hit, seeds=seeds[:1], steps=1, project=project, floor=floor),
-                                         views, device))
+              once["onestep"] = M(render(model, batch, oracle(model.sample(image, hit, seeds=seeds[:1], steps=1, project=project,
+                                                                           floor=floor, **ck), batch), views, device))
             key = {"checkpoint": ckpt_path, "weights": weights, "set": set_name, "volume": i,
                    "mesh": int(item["mesh_index"]), "source_view": int(item["source_view"])}
             if kid_on:   # the GT's features (the same in every run: cached per render file and view)
@@ -410,10 +537,10 @@ def main(cfg):
               src = str(cfg.get("inject_source", "gt"))   # the model's own one-step prediction
               if src not in ("gt", "onestep"):
                 raise ValueError(f"inject_source must be gt or onestep, got {src!r}")
-              inject = (model.normalize(batch["x0_raw"].to(device).float()) if src == "gt" else "onestep", list(cfg.inject_fields))
+              inject = (model.targets(batch["x0_raw"].to(device).float(), hit) if src == "gt" else "onestep", list(cfg.inject_fields))
             lock = None
             if cfg.get("lock_layers"):   # oracle: those depth layers held at the ground truth, only the others denoised
-              lock = (model.normalize(batch["x0_raw"].to(device).float()), [int(v) for v in cfg.lock_layers])
+              lock = (model.targets(batch["x0_raw"].to(device).float(), hit), [int(v) for v in cfg.lock_layers])
             for out_key in outs:
               cs_name, steps = out_key
               if cfg.get("layer_stages"):   # the depth-layer groups denoised one after the other, `steps` steps each
@@ -421,10 +548,30 @@ def main(cfg):
                                         [list(map(int, grp)) for grp in cfg.layer_stages], seeds=seeds, steps=steps, floor=floor,
                                         t_min=float(cfg.get("sampler_t_min", 0.0)))
               else:
+                rec = TrajectoryRecorder(model, batch, hit, views, device, floor, M) if save_traj else None
                 g = model.sample(image.expand(K, *image.shape[1:]), hit.expand(K, *hit.shape[1:]), seeds=seeds, steps=steps,
                                  project=project, floor=floor, inject=inject, t_min=float(cfg.get("sampler_t_min", 0.0)), lock=lock,
                                  hidden_shift=cfg.get("hidden_shift"),
-                                 **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}))
+                                 **({"hidden_shift_grid": cfg.hidden_shift_grid} if cfg.get("hidden_shift_grid") else {}),
+                                 **({"visible_steps": int(cfg.visible_steps)} if cfg.get("visible_steps") is not None else {}),
+                                 **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}),
+                                 **({"trajectory": rec} if rec is not None else {}), **ck)
+                if rec is not None:
+                  tdir = os.path.join(outs[out_key], "trajectory")
+                  rec.save(os.path.join(tdir, f"{set_name}_{i}.npz"), traj_dtype,
+                           {**key, "target_views": [int(v) for v in item["target_views"]], "seeds": [int(v) for v in seeds],
+                            "steps": int(steps), "hidden_shift": cfg.get("hidden_shift"),
+                            "hidden_shift_grid": cfg.get("hidden_shift_grid") or "visible",
+                            "visible_steps": cfg.get("visible_steps"), "corrector_k": corr_k,
+                            "t_min": float(cfg.get("sampler_t_min", 0.0)), "samples": K, "dtype": str(traj_dtype),
+                            "x0_hat_index": "x0_hat[k] is the model's prediction from x_t[k] at t[k], k = 0 .. steps - 1; "
+                                            "x_t[0] = the pure noise, x_t[steps] = the output"})
+                  save_gaussians(os.path.join(tdir, f"{set_name}_{i}_gaussians.npz"),
+                                 {"sample": {k: v[:1] for k, v in g.items()},
+                                  "x0_hat_last": model.decode(rec.last_x0_hat[:1], floor)},
+                                 batch, device, model.max_sh_degree)
+                  traj_rows[out_key] += [{**key, **r} for r in rec.rows]
+              g = oracle(g, batch)   # (dead_slots_oracle; else g itself)
               samples = [render(model, batch, {k: v[j:j + 1] for k, v in g.items()}, views, device) for j in range(K)]
               if save_g:
                 save_gaussians(os.path.join(outs[out_key], "gaussians", f"{set_name}_{i}.npz"),
@@ -445,7 +592,7 @@ def main(cfg):
               if lock is not None:   # plain_swap: the plain sample (no lock, same noise) with the locked layers swapped to the ground truth
                 gp = model.sample(image.expand(K, *image.shape[1:]), hit.expand(K, *hit.shape[1:]), seeds=seeds, steps=steps,
                                   project=project, floor=floor, inject=inject, t_min=float(cfg.get("sampler_t_min", 0.0)),
-                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}))
+                                  **({"colour_schedule": schedule_of[cs_name]} if schedule_of[cs_name] is not None else {}), **ck)
                 gt_g = model.decode(lock[0], floor)
                 gp = {name: v[:1].clone() for name, v in gp.items()}
                 for name in gp:
@@ -469,9 +616,32 @@ def main(cfg):
 
   for out_key, out_dir in outs.items():
     write_outputs(cfg, out_dir, rows[out_key], view_rows[out_key])
+    if save_traj and traj_rows[out_key]:
+      with open(os.path.join(out_dir, "trajectory", "metrics.csv"), "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(traj_rows[out_key][0]))
+        w.writeheader()
+        w.writerows(traj_rows[out_key])
     if kid_on:
       write_kid(out_dir, kid_rows[out_key], {"feature": kid_features.FEATURE_TAG, "steps": out_key[1], "colour_schedule": out_key[0],
-                                             "noise_seed": noise_seed, "kid": OmegaConf.to_container(kid)})
+                                             "noise_seed": noise_seed, "kid": OmegaConf.to_container(kid),
+                                             "meshes_scored": {st: len(ix) for st, ix in chosen.items()},
+                                             "meshes_in_set": kid_meshes, "max_volumes": cfg.max_volumes})
+
+
+def corrector_k(cfg, model):
+  """The samplers' corrector_k (GSDiffusionModel.sample): cfg.corrector_k, null = 1, for a diffusion.corrector run; None (the
+  sampler's own default, no corrector) otherwise -- setting it there is an error."""
+  k = cfg.get("corrector_k")
+  if not model.has_corrector:
+    if k is not None:
+      raise SystemExit(f"corrector_k={k}: the run has no corrector (diffusion.corrector)")
+    return None
+  if cfg.get("layer_stages"):
+    raise SystemExit("layer_stages: not with a diffusion.corrector run")
+  k = 1 if k is None else int(k)
+  if k < 0:
+    raise SystemExit(f"corrector_k must be >= 0, got {k}")
+  return k
 
 
 def write_kid(out_dir, rows, meta):
@@ -483,6 +653,29 @@ def write_kid(out_dir, rows, meta):
   np.savez(path, gen=np.stack([r["gen"] for r in rows]).astype(np.float32), gt=np.stack([r["gt"] for r in rows]).astype(np.float32),
            meta=json.dumps(meta), **{c: np.array([r[c] for r in rows]) for c in cols})
   print(f"wrote {path} ({len(rows)} images)", flush=True)
+
+
+SUMMARY_NOTES = (
+  "<metric>_se: std / sqrt(n_volumes), volumes as independent units. Views of one mesh are correlated, so it is optimistic when a "
+  "set has several volumes per mesh; <metric>_se_mesh (n_meshes): the mesh-clustered SE (each mesh's volumes averaged first, the "
+  "SE over meshes), the one to compare across runs. Neither biases a mean or a paired difference. "
+  "max_volumes subsets: a fixed subset (seed, set name), paired across runs with the same split; with kid.enabled the sets are one "
+  "volume per mesh first, so max_volumes is a subset of the MESHES (e.g. 100 of ~400 for the s1345 val_views_* sets): state it.")
+
+
+def mesh_clustered_se(rs):
+  """{n_meshes, <metric>_se_mesh}: the SE of each metric's mean with the volumes clustered by mesh -- the per-mesh means of the
+  finite values, their std / sqrt(meshes) (None with < 2 meshes). The plain <metric>_se treats volumes as independent."""
+  meshes = sorted({int(r["mesh"]) for r in rs})
+  out = {"n_meshes": len(meshes)}
+  for k in METRICS:
+    per = {}
+    for r in rs:
+      if np.isfinite(float(r[k])):
+        per.setdefault(int(r["mesh"]), []).append(float(r[k]))
+    v = np.array([np.mean(x) for x in per.values()], dtype=float)
+    out[f"{k}_se_mesh"] = float(v.std(ddof=1) / math.sqrt(len(v))) if len(v) > 1 else None
+  return out
 
 
 def write_outputs(cfg, out_dir, rows, view_rows):
@@ -504,9 +697,10 @@ def write_outputs(cfg, out_dir, rows, view_rows):
       v = v[np.isfinite(v)]
       entry[k] = float(v.mean()) if len(v) else None
       entry[f"{k}_se"] = float(v.std(ddof=1) / math.sqrt(len(v))) if len(v) > 1 else None
+    entry.update(mesh_clustered_se(rs))   # (additive: the columns above are unchanged)
     out.append(entry)
   with open(os.path.join(out_dir, "summary.json"), "w") as f:
-    json.dump({"config": OmegaConf.to_container(cfg), "results": out}, f, indent=1)
+    json.dump({"config": OmegaConf.to_container(cfg), "results": out, "notes": SUMMARY_NOTES}, f, indent=1)
   print(f"wrote {out_dir}", flush=True)
 
 

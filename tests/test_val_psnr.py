@@ -31,6 +31,7 @@ def _train_fake(skip):
   logged = []
   fake = types.SimpleNamespace(
     cfg=OmegaConf.create({"diffusion": {"photom": {"enabled": True, "weight": 10.0}}}), views_seen=0, pixels_seen=0,
+    device=torch.device("cpu"),   # (speedups.fast_loss_parts, the default: _log_parts reads the counts in one sync on the device)
     _accepted_since_step=False, spike_skip=types.SimpleNamespace(check=lambda v: skip, average=None),
     _diffusion_losses=lambda batch: (torch.tensor(0.5), {"opacity": torch.tensor(0.1)}, {"opacity": 7}, "x0_hat", "t"),
     _photom_active=lambda: True,

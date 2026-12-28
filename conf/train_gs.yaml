@@ -12,6 +12,8 @@ defaults:
   # LR scheduler: step_cosine (warmup + cosine over total_steps), time_wsd (warmup-stable-decay over
   # max_seconds of training time; also stops the run -- see conf/sched/time_wsd.yaml), or sched=null for none
   - sched: step_cosine
+  # training-loop speed-ups (conf/speedups/all.yaml, the default: all seven on); speedups=none: each switch off = the code before them
+  - speedups: all
   - _self_
 
 # Stop after this many seconds of TRAINING time (the optimization pass of each batch: forward, backward,
@@ -94,6 +96,23 @@ data:
   # An epoch is this many passes over the training volumes (each access draws its own target views, t and noise), e.g. so a
   # one-volume run fills a batch and has epochs of many steps. 1 = one pass.
   repeat: 1
+  # Diffusion mode: several render files + their grids as ONE corpus, a list of {source_h5, grids_dir} (source_h5 null: the grids'
+  # own attribute), instead of diffusion.source_h5 / diffusion.grids_dir (which must be null then). The meshes (mesh_paths) must be
+  # distinct across shards. They become one virtual render file <output_dir>/corpus_<hash>.h5 (gs_dataset.render_corpus): shard k's
+  # rows and mesh ids follow the earlier shards'; everything else -- mesh_split / view_split (by mesh name: a mesh's view split is
+  # the one it gets alone), the validation sets, the x0 normalization (over the whole corpus's training grids, each grid's moments
+  # cached in its own grids dir) -- is as for one render file. null: one render file (diffusion.source_h5 / grids_dir).
+  #   data.shards='[{source_h5:/x/shard1.h5,grids_dir:/x/shard1/grids_sparse},{source_h5:/x/shard3.h5,grids_dir:/x/shard3/grids_sparse}]'
+  # Every diffusion run writes its split to <output_dir>/split.json (train_gs.write_split): held-out meshes and per-mesh held-out
+  # views by mesh name, each mesh's shard.
+  shards: null
+  # Diffusion mode: more validation sets from other render files, name: {source_h5, grids_dir, max_meshes, seed,
+  # max_source_view_num} -- eval_diffusion.py's extra_sets (the same builder, gs_diffusion.extra_dataset: max_meshes of the file's
+  # meshes, a random subset by (seed, name), null: all; sources their views with view number < max_source_view_num; targets any of
+  # the mesh's other views), but seeded like the other validation sets. grids_dir is required. Validated and logged like the other
+  # sets (<name>/<validation>/...); the x0 normalization is the run's. null: none.
+  #   data.extra_val_sets='{test_shard2:{source_h5:/x/shard2.h5,grids_dir:/x/shard2/grids_sparse,max_meshes:null,seed:0,max_source_view_num:45}}'
+  extra_val_sets: null
 
 model:
   patch_size: 14            # WT's patch size; head output grid = sqrt(P) * patch_size per side
@@ -330,6 +349,12 @@ loader:
   num_workers: 4
   persistent_workers: true
 
+# the validation sets' loaders (train_gs.GSDataModule.val_dataloader): each set's items loaded by this many persistent worker
+# processes (at most loader.num_workers; the same volumes in the same order and the same items as in the main process:
+# PairedRandomSampler, per-volume seeding). 0: in the main process (before 2026-12-23 always; ~70 % of a validation's time)
+val_loader:
+  num_workers: 3
+
 trainer:
   max_epochs: 20000
   accelerator: auto
@@ -347,7 +372,9 @@ trainer:
 # (AdamW, weight decay 0.01, gradient clipping 1.0) is `optim` / trainer.gradient_clip_val below; keep the repo's own LR schedule.
 diffusion:
   enabled: false
-  grids_dir: null              # the finalized grids: <grids_dir>/mesh<M>_view<V>.h5
+  grids_dir: null              # the finalized grids: a dir <grids_dir>/mesh<M>_view<V>.h5, or a packed file (pack_grids.py,
+                               # e.g. <shard>/anchored_wd0.3_rbg/grids.h5); anywhere a grids_dir is taken (data.shards,
+                               # extra sets, eval_diffusion) either works
   source_h5: null              # the render file the grids were fit from; null: the grids' own `source_h5` attribute, which is a path on
                                # the machine that fit them -- set this to run elsewhere
   # also needed: data.input=image, data.item=null (the default 0 trains on ONE listed grid), data.depth_size=null (the grids are at the
@@ -442,6 +469,35 @@ diffusion:
     attn_pattern: joint          # the branch blocks' attention: joint (every block over all branches' tokens) | alt (joint branch
                                  # branch, repeated) | fact (joint branch patch, repeated) | a list of joint / branch / patch per block
                                  # (branch: own branch's tokens only; patch: a patch's K branch tokens only); non-joint: mid none only
+    opacity_in: [offset, colour, scale]   # the branches that also predict the opacity (merged: the mean of their predictions; each
+                                 # its own x0 loss channel, 16 loss channels by default); [colour]: only the colour branch (offset /
+                                 # scale 3 channels, 14 loss channels, no mean). A non-empty subset of offset, colour, scale
+    opacity_loss_weight: 1.0     # each opacity loss channel's weight, the split x0 loss divided by the weights' sum (1: the plain mean;
+                                 # opacity_in [colour] + 3: opacity's default share 3/16, (13 channels + 3 x opacity) / 16)
+  # Correction Training (Ahn et al., arXiv 2610.14136; github.com/sunovivid/correction-training): a second head, the corrector C,
+  # of the same kind as the denoiser D (diffusion.dim / in_proj / attention / film / readout / mask_attn, the same per-layer t
+  # conditioning, image features (one backbone pass, shared), token packing and hit mask), num_blocks blocks of its own. Its token's
+  # values are D's x0 prediction (STOP-GRADIENT; the noise at the invalid slots, as D's input) instead of the noisy state, not x_t
+  # (the paper's proposal-only default); it predicts x0 directly. Training (K_train = 1): + lambda_corr (= 1) x the same masked x0
+  # loss on C(sg(x0_hat), t) (x0_weight applies to both), D keeps its own loss. photom (with diffusion.photom on): both (the
+  # rendering loss on D's prediction AND on C's) | corrector (on C's only: D gets the x0 loss alone). Logged: loss/x0 (D),
+  # loss/x0_corr[/<part>] (C), loss/photom (D), loss/photom_corr (C). Both heads are in the EMA. Sampling (Algorithm 2): at every
+  # step x0_hat = D(x_t, t), then K times x0_hat = C(x0_hat, t), then the Euler step (GSDiffusionModel.sample's corrector_k; the
+  # validations / panels / orbits use K = 1; eval_diffusion.py's corrector_k). residual: C's output is added to its input
+  # (zero-initialized: the identity at init) instead of replacing it. Not with colour_noise separate / fixed_t.
+  # split_branches models (the hybrid head): C is a second SplitBranchHead of D's kind (split_branches.dim / image_dim / mid /
+  # mid_dim, joint attention, the same per-layer t incl. schedule.phase 3's hidden-synced t), the layout of corrector.split (null:
+  # D's; num_blocks is not read); its loss has D's split form (16 branch channels, each opacity on its own; loss/x0_corr/merged
+  # and /opacity_<branch> logged like D's). mid none: only corrector.split null (C mirrors D's num_blocks / attn_pattern).
+  # Off (or a config without the key): no parameter, everything bit for bit as before (a checkpoint without the corrector's
+  # weights does not load into a corrector model, nor the other way round)
+  corrector:
+    enabled: false
+    num_blocks: 4                # the single trunk's corrector: its number of blocks (split_branches: corrector.split instead)
+    photom: both
+    residual: false
+    split: null                  # split_branches (mid shared | merged) only: {in_blocks, mid_blocks, out_blocks} of C (a key
+                                 # null or missing: D's); null: D's layout
   cond_dropout:
     p: 0.0                     # 0 = off: nothing is drawn, the random streams and the loss exactly as without dropout
     "null": zeros              # zeros (the features' mean after the z-score; no parameter) | learned (a learned feature_dim
@@ -508,6 +564,64 @@ diffusion:
     rot_form: keep             # which of each Gaussian's 4 equivalent quaternions (two axes flipped) is stored, after the sort:
                                # keep (as fitted; after the sort effectively random) | canonical (largest |w|) | random (fresh per encode;
                                # for rendering-only training: with the x0 loss the rotation target is then unpredictable)
+                               # | bk (canonical, then per Gaussian the one of its 8 versions (forms, +-q) that agrees with its hit
+                               # neighbours: gs_rotfix, precomputed by compute_rot_bk.py into <grids>.rotbk.h5 next to each packed
+                               # grids file; sign as picked; not with scale_order random / empty_opacity / augment.slot_shuffle)
+    empty_opacity: null        # fitted Gaussians with opacity below this become the canonical empty Gaussian in x0 (opacity half of it, on
+                               # the point, isotropic one pixel footprint, identity rotation, grey): the model no longer has to predict the
+                               # arbitrary parameters of invisible Gaussians; the slot stays valid. null: off (as fitted)
+    empty_form: footprint      # the empty Gaussian: footprint (as above) | floor (opacity logit at the clamp -7, every axis exactly at
+                               # the scale floor: scale_floor_px of a pixel at its depth)
+                               # | floor_size (every axis at the scale floor as floor, the opacity as footprint: empty_opacity/2)
+    opacity_form: logit        # the opacity channel (of the fitted opacity a, after the +-7 logit clamp): logit (as always) | sqrt
+                               # (sqrt(a); decode clamp(x, 0, 1)^2) | softlogit (logit(eps + (1 - 2 eps) a); decode (sigmoid(x) - eps) /
+                               # (1 - 2 eps) clamped to [0, 1]). Same Gaussians, smaller off -> visible gap in z (bla/opacity_clipfill).
+                               # Own moments cache (tag opsqrt / opsoft<eps>); the fill's "off" is the form's value of sigmoid(-7).
+                               # Not with empty_opacity
+    opacity_eps: 0.02          # softlogit's eps (in (0, 0.5)); unused by the other forms
+  # Dead fitted Gaussians (the anchored fitter has no opacity floor: ~13-15% of them freeze near opacity 1/255, invisible).
+  # unoccupied: TRAINING treats the slots whose fitted opacity < `opacity` as slots without a depth-peel hit -- the network input
+  # there is the noise (as at invalid slots), no x0 loss, the rendering loss renders the prediction without them (as pruned), and
+  # they are out of the x0 statistics (own cache dir <tag>_deadunocc<opacity>; a checkpoint resumes only with its own setting).
+  # The token packing (token_drop) stays the depth peel's hit mask. SAMPLING is unchanged: the model gets the hit mask and every
+  # hit slot is decoded from its output (it cannot know which are dead). Off (or a config without the key): as before, bit for bit
+  dead_slots:
+    mode: "off"                # "off" | unoccupied
+    opacity: 0.01
+  # Smooth fill of the x0 parameter maps (gs_fill; = bla/fill_split_spectra/fs_compute.py's T1 + whole-layer passes), per grid:
+  # free hit slots push-pull filled from the kept hit slots and set to opacity logit -7 (off), then (nohit) the slots without a hit
+  # push-pull filled from all hit slots. nohit: the no-hit slots of every kept token (>= 1 hit) get the noisy grid as network input
+  # (training AND sampling) and are in the x0 loss; the freed hit slots are supervised (to "off") like any hit slot. Rendering loss,
+  # token packing: unchanged (hit slots). x0 statistics: hit slots, own cache dir. Training fills on the GPU (on_after_batch_transfer).
+  # Off (or a config without the key): as before, bit for bit
+  fill:
+    mode: "off"                # "off" | "on"
+    nohit: true
+    free: none                 # none | dead (fitted opacity < opacity_threshold) | importance (dead + least important prune_frac)
+    opacity_threshold: 0.01
+    prune_frac: 0.5
+    masks: null                # free importance: directory of compute_importance.py's files (one per packed grids.h5)
+    method: pushpull           # pushpull | nearest (every hole copies all channels of its nearest source slot of the layer: jump
+                               # flooding, gs_fill.nearest_index; same passes, -7 at freed slots; moments cache tagged "nn") |
+                               # mix (mix_alpha NN + (1 - mix_alpha) push-pull per hole, same passes; quaternions as the push-pull
+                               # treats them for the rot_form, renormalized; moments cache tagged "mix<alpha>")
+    mix_alpha: 0.5             # method mix: the NN weight (0: push-pull, 1: nearest)
+    freed_opacity: "off"       # "off": the freed slots' opacity logit -7 | keep: their own encoded (fitted, dead) logit; the other
+                               # 13 channels filled as with off; moments cache tagged "keepop"
+    loss: dense                # dense: the filled no-hit slots of kept tokens are in the x0 loss | hit: only the hit slots are
+                               # (the baseline's loss mask); the filled slots stay the network input and are fed back when sampling
+  # Point drop (gs_pointdrop; a training regularizer): every training step, points of the source cloud (depth-peel hit slots) are
+  # removed on the device, before the fill -- they become no-hit slots everywhere (input, token packing, loss as no-hit, not
+  # rendered); the photometric target is unchanged; nothing is removed when validating / sampling. rule: truncate (the slot and
+  # every deeper slot of its pixel) | repeel (the slot alone, the deeper ones move up a layer with their anchors and targets).
+  # select: all (rate = the fraction of hit slots actually removed per sample, calibrated exactly) | dead (each dead slot, fitted
+  # opacity < opacity_threshold, a seed with probability rate). Logged: train/point_drop/*. Off: as before, bit for bit
+  point_drop:
+    mode: "off"                # "off" | "on"
+    select: all
+    rule: truncate
+    rate: 0.1
+    opacity_threshold: 0.01
   # Render-invariant augmentation of the TRAINING grids (gs_diffusion.augment_x0; the statistics, validations and eval are not
   # augmented): the same Gaussians written down differently. Meant for rendering-only training (x0_weight=0): with the x0 loss on, a
   # shuffled target is unpredictable.

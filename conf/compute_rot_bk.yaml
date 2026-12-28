@@ -1,0 +1,27 @@
+# Config for compute_rot_bk.py -- see its docstring.
+defaults:
+  - _self_
+  - override hydra/job_logging: none
+  - override hydra/hydra_logging: none
+
+grids: ???          # a packed grids file (pack_grids.py); only read
+source_h5: null     # its render file (null: the grids' own source_h5 attribute)
+out: null           # null: next to the grids file (gs_rotfix.picks_path, where training / evals look for it)
+encoding:           # the run's diffusion.scale_encoding (rot_form is bk; the picks are only valid for this sort / floor)
+  scale_order: sorted
+  scale_floor_px: 0.1
+  scale_floor_mode: max
+depth_size: 504     # data.depth_size (the source view's depth peel resampled to it, as the training reads it)
+num_layers: 6
+limit: null         # only the first `limit` grids, nothing written (a timing estimate)
+device: cuda
+num_workers: 8
+log_every: 200
+diagnostics: true   # per grid the mean neighbour dot, canonical vs bk (CPU, ~0.1 s/grid)
+
+hydra:
+  job:
+    chdir: false
+  output_subdir: null
+  run:
+    dir: .

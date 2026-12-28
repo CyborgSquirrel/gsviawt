@@ -52,10 +52,53 @@ loss:
                         # | color (the same, over one fresh uniform random solid RGB colour per step).
                         # Evaluation (regression mode's held-out PSNR) is always over black
 
+# smoothness penalty DURING the fit (anchored_3dgs.SmoothPenalty; bla/smooth_fullfit): smooth_finetune.py's pair (a) penalty on
+# the rendered subset's own slot lattice every combined-fit step, and (finetune: true) in the per-view fine-tune. Off by default
+# (lam 0 and no lam_views: the plain fit, bit for bit).
+smooth:
+  lam: 0.0              # lam of every view (0 and no lam_views = off)
+  lam_views: null       # {local view: lam} (or a json file of one) overriding lam per view, e.g. smooth_finetune's calibrated
+                        # lam of each view's grid (_smooth/<grid>.json "lam")
+                        # a json path with {M} = a per-mesh template (fit_batched shard mode), {M} <- mesh_index; that file
+                        # must list every training view. On the command line quote it: 'smooth.lam_views="/d/mesh{M}.json"'
+  ramp: 0.0             # combined fit: lam ramps linearly 0 -> lam over the first ramp x combined.steps (0: full from step 1)
+  finetune: true        # also during the per-view fine-tune (that view's lam, no ramp)
+  delta: 1.0            # = smooth_finetune.yaml's delta / k_surf / cull / weights / std
+  k_surf: 2.0
+  gate: peel            # pair gate (bla/smooth_gate): peel = keep 4-neighbour same-layer pairs with |z_i - z_j| <= k_surf x min
+                        # footprint at the slots' depth-peel depths (fixed); dist3d = keep a pair while its two Gaussians' current
+                        # centres are within gate_k x min footprint (re-decided every step, detached); none = every both-hit pair
+  gate_k: 2.0           # dist3d's threshold in footprints (unused by peel / none)
+  cull: -5.54
+  weights:
+    opacity: 1.0
+    shape_a: 1.0
+    offset: 1.0
+  std:
+    opacity: [3.418478134160579]
+    shape_a: [1.7015788647841936, 1.677296988911645, 1.6951853750189092, 1.1579194280318774, 1.3247606629173354, 1.4632383288563102]
+    offset: [4.720329659217217, 4.793894487518396, 4.3123943015404445]
+
+# scale regularization DURING the fit (anchored_3dgs.ScaleReg; bla/scale_reg): terms on each rendered Gaussian's log-scales in
+# slot footprints, x = log(s / fp), mean over the subset's Gaussians, every combined-fit step and (finetune: true) in the
+# per-view fine-tune. Off by default (no terms, or every lam 0: the plain fit, bit for bit).
+scale_reg:
+  terms: []             # list of {kind, k, lam}: quad (mean (max(x, log floor) - log k)^2), hinge (mean max(0, x - log k)^2),
+                        # l1 (mean s / fp; k unused), aniso (mean max(0, log(s_max / max(s_min, floor fp)) - log k)^2, k = r)
+  floor: 0.1            # quad / aniso: axes below floor x fp count as at the floor (no gradient; the encoding's 0.1 px floor)
+  ramp: 0.0             # combined fit: strength ramps linearly 0 -> 1 over the first ramp x combined.steps (0: full from step 1)
+  finetune: true        # also during the per-view fine-tune (no ramp)
+
 # regression mode: these local views are held out instead of the val_fraction split, and every written view's held-out PSNR
 # (mean over these views, full image, like fit_3dgs's val/PSNR) is reported for the shared and the fine-tuned grids
 regression:
   held_views: null
+
+fast_step: true         # the fast per-step loop (anchored_fast.py; ~1.5x per combined-fit step; validated against the reference's
+                        # rerun band, bla/fit_speed/step/README.md); loss.background noise always runs the reference loop.
+                        # false: the reference loops in anchored_3dgs.py (results differ only by float rounding)
+render_packed: false    # fast_step only: gsplat unpacked mode (fewer kernels and host syncs, faster, same result); true = packed,
+                        # the reference's mode
 
 log_every: 1000         # console loss line every this many steps (the per-step losses are saved, and go to wandb when on)
 wandb:

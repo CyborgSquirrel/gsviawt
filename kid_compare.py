@@ -94,6 +94,9 @@ def compare(a, b=None, sets=None):
       ib = order(b, np.flatnonzero(b["set"] == s))
       if not (len(ib) == len(ia) and (b["mesh"][ib] == a["mesh"][ia]).all() and (b["view"][ib] == a["view"][ia]).all()):
         raise SystemExit(f"set {s}: the two feature files do not have the same (mesh, view) images")
+      if "source_view" in a and "source_view" in b and not (b["source_view"][ib] == a["source_view"][ia]).all():
+        # (the same targets conditioned on other sources: the GT term would still cancel, the generated one would not be paired)
+        raise SystemExit(f"set {s}: the two feature files condition the same (mesh, view) images on different source views")
       gt_diff = float(np.abs(b["gt"][ib] - a["gt"][ia]).max())
       eb = set_estimates(blocks(b["gen"][ib], b["gt"][ib], b["mesh"][ib]))
       row["gt_max_abs_diff"] = gt_diff   # ~0: the same GT features (else the GT term does not cancel exactly)
