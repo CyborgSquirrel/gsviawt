@@ -41,8 +41,13 @@ GEO_FEATURES = ("linearity", "planarity", "scattering", "curvature", "tilt_up", 
 GEO_DIM = len(GEO_FEATURES)
 N_SHAPE = 7          # the first seven: zeroed (after the normalization) on a degenerate token
 GEO_SOURCES = ("hits", "ffill")
-GEO_DESC_DEFAULTS = dict(enabled=False, kind="hand", source="hits", min_hits=8, dim=8, heads="all")   # diffusion.geo_desc without the key: off
-CAMERA_UP = (0.0, -1.0, 0.0)   # OpenCV camera axes: y down
+GEO_DESC_DEFAULTS = dict(enabled=False, kind="hand", source="hits", min_hits=8, dim=8, heads="all", mode="concat",
+                         blocks="all")   # diffusion.geo_desc without the key: off
+# mode: concat = the channels appended to q / k (head dim 64 + dim: the flash kernel's 96 bucket) | add = added into the last `dim`
+# channels of q / k (head dim stays 64; both maps zero-initialized). blocks: which blocks get them (geo_block_mask).
+GEO_MODES = ("concat", "add")
+GEO_BLOCKS = ("all", "mid", "branch")
+CAMERA_UP = (0.0, -1.0, 0.0)   # OpenCV camera axes: y down (tilt_up = |n . up| = |n_y|, the same float: no up vector on the device)
 
 # per source: (mean, std) of the raw features over the kept tokens (>= 1 real hit) of 300 training volumes (75 per shard of the
 # 4-shard full-fit-smoothed data, bla/geo_desc/data_check.py), the shape features over the valid tokens at min_hits 8;
@@ -57,7 +62,8 @@ GEO_STATS = {
 
 def normalize_geo_desc(g):
   """diffusion.geo_desc (None or missing keys: the defaults, off) -> {"enabled", "kind" (hand | pointnet), "source", "min_hits", "dim", "heads"} (heads: "all"
-  or a positive int, the number of each block's heads that get the channels, the first ones)."""
+  or a positive int, the number of each block's heads that get the channels, the first ones) + "mode" / "blocks" when not at
+  their defaults (concat / all)."""
   g = {**GEO_DESC_DEFAULTS, **dict(g or {})}
   unknown = sorted(set(g) - set(GEO_DESC_DEFAULTS))
   if unknown:
@@ -78,7 +84,40 @@ def normalize_geo_desc(g):
     if heads < 1:
       raise ValueError(f"diffusion.geo_desc.heads must be 'all' or >= 1, got {g['heads']!r}")
   out["heads"] = heads
+  # the speed variants (bla/geo_desc/speed): a key at its default is left out of the result, so the dict (and a config saved
+  # with it) is the one before them
+  mode = str(g["mode"])
+  if mode not in GEO_MODES:
+    raise ValueError(f"diffusion.geo_desc.mode must be one of {GEO_MODES}, got {mode!r}")
+  if mode != "concat":
+    out["mode"] = mode
+  blocks = g["blocks"]
+  if isinstance(blocks, str):
+    if blocks not in GEO_BLOCKS:
+      raise ValueError(f"diffusion.geo_desc.blocks must be one of {GEO_BLOCKS} or a list of block indices, got {blocks!r}")
+  else:
+    blocks = sorted({int(i) for i in blocks})
+    if not blocks or blocks[0] < 0:
+      raise ValueError(f"diffusion.geo_desc.blocks: a non-empty list of block indices >= 0, got {g['blocks']!r}")
+  if blocks != "all":
+    out["blocks"] = blocks
   return out
+
+
+def geo_block_mask(blocks, n_branch, n_mid=0):
+  """diffusion.geo_desc.blocks -> per block (the trunk's blocks; a split head's branch blocks, then its middle blocks) True = it
+  gets the geometry channels. all: every one | mid / branch: a split head's middle / branch blocks only | a list of indices into
+  that order."""
+  n = n_branch + n_mid
+  if blocks == "all":
+    return [True] * n
+  if blocks in ("mid", "branch"):
+    if n_mid == 0:
+      raise ValueError(f"diffusion.geo_desc.blocks {blocks}: only for a split head with a middle (split_branches.mid)")
+    return [(i >= n_branch) == (blocks == "mid") for i in range(n)]
+  if max(blocks) >= n:
+    raise ValueError(f"diffusion.geo_desc.blocks: index {max(blocks)} out of range ({n} blocks)")
+  return [i in blocks for i in range(n)]
 
 
 def forward_fill(xyz, hit):
@@ -93,11 +132,24 @@ def forward_fill(xyz, hit):
   return torch.stack(layers, -4), torch.stack(have, -3)
 
 
-def _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits):
+def patch_rows(z, flat, patch_size):
+  """z (B, L, H, W, ...) per-pixel -> the patches of the tokens at the flat (b, l, p) indices `flat` (T,) (PackIndex.flat's order):
+  (T, patch_size^2, ...), the pixels in (py px) order -- rearrange's "b l (gh gw) (py px)" rows, gathered without splitting the
+  whole grid."""
+  b, l, hh, ww = z.shape[:4]
+  gh, gw = hh // patch_size, ww // patch_size
+  v = z.reshape(b, l, gh, patch_size, gw, patch_size, *z.shape[4:])
+  bi, li, pi = flat // (l * gh * gw), (flat // (gh * gw)) % l, flat % (gh * gw)
+  return v[bi, li, pi // gw, :, pi % gw].reshape(len(flat), patch_size * patch_size, *z.shape[4:])
+
+
+def _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits, flat=None):
   """Per token (B, L, P) of the source's points (see raw_descriptor): a dict of pts (B, L, P, S, 3) (0 off the points), ok
   (B, L, P, S) bool, y (the points centred on their centroid, in patch footprints at its depth, 0 off the points), n / n_real
   (points / real hits), c (the centroid), valid (n >= max(3, min_hits)), evals (ascending: l3, l2, l1), evecs (columns, the same
-  order; evecs[..., 0] the normal, sign-disambiguated toward the camera), tilt_up / tilt_view. fp32."""
+  order; evecs[..., 0] the normal, sign-disambiguated toward the camera), tilt_up / tilt_view. fp32.
+  flat (T,) long: only the tokens at these flat (b, l, p) indices (a PackIndex's flat), every (B, L, P) above (T,) instead: the
+  same per-token numbers (each token's own points only), without the work on the dropped ones."""
   if source not in GEO_SOURCES:
     raise ValueError(f"geo_desc source must be one of {GEO_SOURCES}, got {source!r}")
   xyz = xyz_cam.float()
@@ -105,14 +157,20 @@ def _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits):
   real = hit
   if source == "ffill":
     xyz, hit = forward_fill(xyz, hit)
-  split = lambda z: rearrange(z, "b l (gh py) (gw px) ... -> b l (gh gw) (py px) ...", py=patch_size, px=patch_size)
+  if flat is None:
+    split = lambda z: rearrange(z, "b l (gh py) (gw px) ... -> b l (gh gw) (py px) ...", py=patch_size, px=patch_size)
+  else:
+    flat = flat.to(xyz.device)
+    split = lambda z: patch_rows(z, flat, patch_size)
   pts, ok, ok_real = split(xyz), split(hit), split(real)                                  # (B, L, P, S, 3), (B, L, P, S)
   w = ok.float()
   n = w.sum(-1)                                                                           # (B, L, P)
   n_real = ok_real.float().sum(-1)
   pts = torch.where(ok[..., None], pts, 0.0)
   c = (pts * w[..., None]).sum(-2) / n.clamp_min(1)[..., None]                            # (B, L, P, 3) the centroid
-  fx = K[:, 0, 0].float().to(xyz.device)[:, None, None]                                   # (B, 1, 1)
+  fx = K[:, 0, 0].float().to(xyz.device)
+  b, l, hh, ww = hit.shape[:4]
+  fx = fx[:, None, None] if flat is None else fx[flat // (l * (hh // patch_size) * (ww // patch_size))]   # (B, 1, 1) | (T,)
   fp = (patch_size * c[..., 2].clamp_min(1e-6) / fx)                                      # (B, L, P) the footprint at the centroid
   y = (pts - c[..., None, :]) / fp[..., None, None] * w[..., None]                        # centred, in footprints, 0 off the points
   cov = torch.einsum("...si,...sj->...ij", y, y) / n.clamp_min(1)[..., None, None]        # (B, L, P, 3, 3)
@@ -123,20 +181,19 @@ def _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits):
   flip = ((normal * c).sum(-1) > 0)[..., None]                                            # toward the camera (at the origin)
   evecs = torch.cat([torch.where(flip, -normal, normal)[..., None], evecs[..., 1:]], dim=-1)
   normal = evecs[..., :, 0]
-  up = torch.tensor(CAMERA_UP, device=normal.device)
   ray = c / c.norm(dim=-1, keepdim=True).clamp_min(1e-12)
   return {"pts": pts, "ok": ok, "y": y, "n": n, "n_real": n_real, "c": c, "valid": valid, "evals": evals, "evecs": evecs,
-          "tilt_up": (normal * up).sum(-1).abs(), "tilt_view": (normal * ray).sum(-1).abs()}
+          "tilt_up": normal[..., 1].abs(), "tilt_view": (normal * ray).sum(-1).abs()}
 
 
 @torch.no_grad()
-def raw_descriptor(xyz_cam, hit, K, patch_size, source="hits", min_hits=8):
+def raw_descriptor(xyz_cam, hit, K, patch_size, source="hits", min_hits=8, flat=None):
   """The raw (unnormalized) per-token descriptor: xyz_cam (B, L, H, W, 3) camera-space hit points (NaN where none), hit (B, L, H, W)
   bool, K (B, 3, 3) the depth camera's intrinsics -> (B, L, P, GEO_DIM) float32 in GEO_FEATURES' order, P = (H / patch)(W / patch)
   in the tokens' row-major (h w) order. A degenerate token (fewer than max(3, min_hits) points): its shape features 0, valid 0.
-  fp32, autocast off, no gradient."""
+  fp32, autocast off, no gradient. flat: only those tokens (T, GEO_DIM) (see _patch_geometry)."""
   with torch.autocast(device_type=xyz_cam.device.type, enabled=False):
-    g = _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits)
+    g = _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits, flat)
     s2 = patch_size * patch_size
     ev = g["evals"]
     l3, l2, l1 = ev[..., 0].clamp_min(0), ev[..., 1].clamp_min(0), ev[..., 2].clamp_min(0)
@@ -161,35 +218,76 @@ class GeoPoints:
   """diffusion.geo_desc kind pointnet's per-token input (clean: computed once per batch, outside the graph): pts (B, L, P, S, 4) the
   canonicalized points (x, y, z in the patch's eigenframe, in footprints) + their validity (1 / 0; 0 everywhere at an invalid
   point, and every point of a too-few token invalid), extras (B, L, P, 5) in POINTNET_EXTRAS' order. Slices / expands along the
-  batch like a tensor (the callers' geo[:k], geo[i:i + 1], geo.expand(K, *geo.shape[1:]))."""
+  batch like a tensor (the callers' geo[:k], geo[i:i + 1], geo.expand(K, *geo.shape[1:])).
+  GeoPoints.lazy (GSDiffusionModel.geo_inputs): holds the source points instead and computes canonical_points only when read --
+  rows(flat) for the kept tokens only (what the heads read: head_rows), pts / extras for every token (once, cached)."""
 
   def __init__(self, pts, extras):
-    self.pts, self.extras = pts, extras
+    self._pts, self._extras, self._src = pts, extras, None
+
+  @classmethod
+  def lazy(cls, xyz_cam, hit, K, patch_size, source="hits", min_hits=8):
+    g = cls(None, None)
+    g._src = (xyz_cam, hit, K, patch_size, source, min_hits)
+    return g
+
+  def _full(self):
+    if self._pts is None:
+      full = canonical_points(*self._src)
+      self._pts, self._extras = full._pts, full._extras
+    return self
+
+  @property
+  def pts(self):
+    return self._full()._pts
+
+  @property
+  def extras(self):
+    return self._full()._extras
+
+  def rows(self, flat):
+    """(pts (T, S, 4), extras (T, 5)) of the tokens at the flat (b, l, p) indices flat (T,): canonical_points of those tokens only
+    when lazy (the same numbers), else the stored rows gathered."""
+    if self._pts is None:
+      r = canonical_points(*self._src[:4], source=self._src[4], min_hits=self._src[5], flat=flat)
+      return r._pts, r._extras
+    n = self._extras.shape[:3].numel()
+    return (self._pts.reshape(n, *self._pts.shape[3:])[flat], self._extras.reshape(n, -1)[flat])
 
   @property
   def shape(self):
-    return self.extras.shape
+    if self._pts is None:
+      hit, ps = self._src[1], self._src[3]
+      return torch.Size((*hit.shape[:2], (hit.shape[2] // ps) * (hit.shape[3] // ps), len(POINTNET_EXTRAS)))
+    return self._extras.shape
+
+  def _map(self, f):
+    if self._pts is None:
+      xyz, hit, K = (f(z) for z in self._src[:3])
+      return GeoPoints.lazy(xyz, hit, K, *self._src[3:])
+    return GeoPoints(f(self._pts), f(self._extras))
 
   def __getitem__(self, idx):
-    return GeoPoints(self.pts[idx], self.extras[idx])
+    return self._map(lambda z: z[idx])
 
   def expand(self, b, *rest):
-    return GeoPoints(self.pts.expand(b, *self.pts.shape[1:]), self.extras.expand(b, *self.extras.shape[1:]))
+    return self._map(lambda z: z.expand(b, *z.shape[1:]))
 
   def to(self, device):
-    return GeoPoints(self.pts.to(device), self.extras.to(device))
+    return self._map(lambda z: z.to(device))
 
 
 @torch.no_grad()
-def canonical_points(xyz_cam, hit, K, patch_size, source="hits", min_hits=8):
+def canonical_points(xyz_cam, hit, K, patch_size, source="hits", min_hits=8, flat=None):
   """kind pointnet's input (a GeoPoints): per token its points centred on their centroid, divided by the patch footprint at the
   centroid's depth, rotated into the points' covariance eigenframe -- x the largest axis, z the normal (toward the camera), y =
   z cross x (right-handed). The largest axis' sign: the points' third moment along it >= 0 (deterministic; a symmetric patch has
   no preferred sign, either is then as good). Translation (at a fixed depth), scale (about the camera) and rotation (about the
   centroid, the normal staying toward the camera) invariant. A token with fewer than max(3, min_hits) points: every point
-  invalid, too_few 1. fp32, autocast off, no gradient."""
+  invalid, too_few 1. fp32, autocast off, no gradient. flat: only those tokens, GeoPoints of (T, S, 4) / (T, 5) (see
+  _patch_geometry)."""
   with torch.autocast(device_type=xyz_cam.device.type, enabled=False):
-    g = _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits)
+    g = _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits, flat)
     e = g["evecs"]
     nrm, ax = e[..., :, 0], e[..., :, 2]                                                  # (B, L, P, 3) each
     third = (torch.einsum("...si,...i->...s", g["y"], ax) ** 3).sum(-1)                  # (off the points y is 0)
@@ -243,7 +341,18 @@ def head_features(head, geo, pack=None):
     return geo
   if pack is None:
     return head.geo_net(geo.pts, geo.extras)
-  return pack.scatter(head.geo_net(pack.gather(geo.pts), pack.gather(geo.extras)))
+  return pack.scatter(head.geo_net(*geo.rows(pack.flat)))
+
+
+def head_rows(head, geo, pack=None):
+  """What the head's blocks read: pack None -> head_features (B, L, P, G); else the kept tokens' rows (T, G) directly -- a tensor
+  gathered, a GeoPoints through head.geo_net on its kept rows only (lazy: canonicalized for those tokens only). The same numbers as
+  pack.gather(head_features(head, geo, pack)), without the scatter / gather round trip."""
+  if pack is None:
+    return head_features(head, geo)
+  if isinstance(geo, GeoPoints):
+    return head.geo_net(*geo.rows(pack.flat))
+  return pack.gather(geo)
 
 
 Z_CLAMP = 5.0   # the z-scores' range: the data check's 99.9th percentiles of |z| are <= 8 (scattering, extent), the maxima 13
@@ -267,10 +376,13 @@ def stats_of(source):
   return torch.tensor(mean, dtype=torch.float32), torch.tensor(std, dtype=torch.float32)
 
 
-def descriptor(xyz_cam, hit, K, patch_size, source="hits", min_hits=8, kind="hand"):
+def descriptor(xyz_cam, hit, K, patch_size, source="hits", min_hits=8, kind="hand", lazy=False):
   """The model's input: kind hand: raw_descriptor, z-scored with GEO_STATS[source] -> (B, L, P, GEO_DIM) float32; kind pointnet:
-  canonical_points' GeoPoints (the learned part runs in the head)."""
+  canonical_points' GeoPoints (the learned part runs in the head); lazy (pointnet): GeoPoints.lazy, canonicalized when read (the
+  heads: their kept tokens only)."""
   if kind == "pointnet":
+    if lazy:
+      return GeoPoints.lazy(xyz_cam, hit, K, patch_size, source, min_hits)
     return canonical_points(xyz_cam, hit, K, patch_size, source, min_hits)
   mean, std = stats_of(source)
   return normalize_descriptor(raw_descriptor(xyz_cam, hit, K, patch_size, source, min_hits), mean, std)

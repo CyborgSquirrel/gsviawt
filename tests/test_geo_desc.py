@@ -674,3 +674,152 @@ def test_varlen_bf16_split(kind, kw):
     with torch.autocast("cuda", dtype=torch.bfloat16):
       out = geo(feats, x_net, t, pack, geo=g)
   assert rel(out.float(), ref) < 3e-2
+
+
+# ---------------------------------------------------------------- speed (bla/geo_desc/speed): exact paths and the variants
+
+def test_speed_descriptor_rows_equal_full():
+  """flat: the kept tokens' rows only = the full grid's rows gathered, bit for bit (raw_descriptor, canonical_points, both
+  sources); the lazy GeoPoints reads the same numbers (rows, pts / extras, slicing / expand)."""
+  xyz, hit, K = scene()
+  pack = gd.PackIndex(gd.token_keep(hit, PS, "empty"))
+  for source in gdesc.GEO_SOURCES:
+    full = gdesc.raw_descriptor(xyz, hit, K, PS, source, 3)
+    assert torch.equal(gdesc.raw_descriptor(xyz, hit, K, PS, source, 3, flat=pack.flat), pack.gather(full))
+    cp = gdesc.canonical_points(xyz, hit, K, PS, source, 3)
+    rows = gdesc.canonical_points(xyz, hit, K, PS, source, 3, flat=pack.flat)
+    assert torch.equal(rows.pts, pack.gather(cp.pts)) and torch.equal(rows.extras, pack.gather(cp.extras))
+    lz = gdesc.descriptor(xyz, hit, K, PS, source, 3, "pointnet", lazy=True)
+    assert lz.shape == cp.shape
+    r = lz.rows(pack.flat)
+    assert torch.equal(r[0], rows.pts) and torch.equal(r[1], rows.extras)
+    sub = lz[1:3].expand(2, *lz.shape[1:])
+    assert torch.equal(sub.pts, cp.pts[1:3]) and torch.equal(lz.extras, cp.extras)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_speed_head_rows_and_lazy_model_exact(split):
+  """head_rows = pack.gather(head_features) (no scatter / gather round trip); the model's lazy geo_inputs give the training loss and
+  every gradient of the eager GeoPoints bit for bit, and the same sample."""
+  extra = {"split_branches": {"enabled": True, **SPL}, "attention": "global"} if split else {}
+  threads = torch.get_num_threads()
+  torch.set_num_threads(1)
+  torch.manual_seed(0)
+  m = gd.GSDiffusionModel(model_cfg(token_drop="empty", geo_desc=PN, **extra), stats())
+  randomize_(m.head, geo_q=True)
+  batch = batch_of()
+  image, hit, seeds, floor = m.inputs(batch, "cpu")
+  lazy = m.geo_inputs(batch, "cpu")
+  xyz, _, K = scene()
+  eager = gdesc.descriptor(xyz, hit, K, PS, "hits", 3, "pointnet")
+  pack = gd.PackIndex(gd.token_keep(hit, PS, "empty"))
+  with torch.no_grad():
+    assert torch.equal(gdesc.head_rows(m.head, lazy, pack), pack.gather(gdesc.head_features(m.head, eager, pack)))
+    assert torch.equal(gdesc.head_rows(m.head, eager, pack), gdesc.head_rows(m.head, lazy, pack))
+  x0_raw = torch.randn(4, gd.CHANNELS, L, H, H, generator=torch.Generator().manual_seed(2))
+  out = []
+  for g in (eager, lazy):
+    m.zero_grad()
+    torch.manual_seed(1)
+    loss = m.training_loss(image, hit, x0_raw, geo=g)[0]
+    loss.backward()
+    out.append((loss.detach(), [p.grad.clone() for p in m.head.parameters() if p.grad is not None],
+                m.sample(image, hit, seeds=seeds, steps=2, geo=g)))
+  torch.set_num_threads(threads)
+  (l0, g0, s0), (l1, g1, s1) = out
+  assert torch.equal(l0, l1) and len(g0) == len(g1) and all(torch.equal(a, b) for a, b in zip(g0, g1))
+  assert all(torch.equal(s0[k], s1[k]) for k in s0)
+
+
+def _all_heads_geo_attention(q, k, v, qg, kg, cu, mx):
+  """adbd069's path: every head at hd + dim (zero channels where a head has none)."""
+  hd = q.shape[-1]
+  q2, k2, v2, _ = gd.geo_augment(q, k, v, qg, kg)
+  return gd.segment_attention(q2, k2, v2, cu, mx, scale=hd ** -0.5)[..., :hd]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_speed_heads_subset_split_call(device):
+  """heads n < all: the geometry heads at hd + dim and the others in their own call at hd = adbd069's all heads at hd + dim."""
+  if device == "cuda" and not torch.cuda.is_available():
+    pytest.skip("CUDA")
+  g = torch.Generator().manual_seed(0)
+  T, Hh, hd, n = 300, 6, 16, 2
+  q, k, v = (torch.randn(T, Hh, hd, generator=g).to(device) for _ in range(3))
+  qg, kg = (torch.randn(T, Hh, 8, generator=g).to(device) for _ in range(2))
+  qg[:, n:] = 0
+  kg[:, n:] = 0
+  cu = torch.tensor([0, 120, 300], dtype=torch.int32, device=device)
+  with torch.autocast(device_type=device, dtype=torch.bfloat16, enabled=device == "cuda"):
+    a = gd.geo_segment_attention(q, k, v, qg, kg, cu, 180, n)
+    b = _all_heads_geo_attention(q, k, v, qg, kg, cu, 180)
+    c = gd.geo_segment_attention(q, k, v, qg, kg, cu, 180, None)
+  assert rel(a.float(), b.float()) < (1e-6 if device == "cpu" else 1e-2)
+  assert torch.equal(c, b)
+
+
+@pytest.mark.parametrize("kw", LAYOUTS + [None], ids=["joint", "fact", "shared", "merged", "trunk"])
+def test_speed_mode_add(kw):
+  """mode add: no extra head dim; both maps zero at init (= the baseline), both get a gradient, trained the output depends on
+  the descriptor; dim > the head dim refused."""
+  ga = {**PN, "mode": "add"}
+  assert gdesc.normalize_geo_desc(ga)["mode"] == "add" and "mode" not in gdesc.normalize_geo_desc(PN)
+  torch.manual_seed(0)
+  if kw is None:
+    base = randomize_(gd.DiffusionHead(FEAT, L, patch_size=PS, attention="frame_ray_global")).eval()
+    torch.manual_seed(0)
+    geo = gd.DiffusionHead(FEAT, L, patch_size=PS, attention="frame_ray_global", geo_desc=ga).eval()
+  else:
+    base = randomize_(gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw)).eval()
+    torch.manual_seed(0)
+    geo = gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw, geo_desc=ga).eval()
+  geo.load_state_dict(base.state_dict(), strict=False)
+  k_params = [p for n, p in geo.named_parameters() if n.endswith(("geo_k_w", "geo_proj.k.weight"))]
+  assert k_params and all((p == 0).all() for p in k_params)
+  feats, x_net, t = inputs(None, 4)
+  gp, hit = points_of()
+  pack = gd.PackIndex(gd.token_keep(hit, PS, "empty"))
+  with torch.no_grad():
+    assert rel(geo(feats, x_net, t, pack, geo=gp), base(feats, x_net, t, pack)) < 1e-6
+  geo.train()
+  geo(feats, x_net, t, pack, geo=gp).square().sum().backward()
+  q_params = [p for n, p in geo.named_parameters() if n.endswith(("geo_q_w", "geo_proj.q.weight"))]
+  assert all(p.grad.abs().sum() > 0 for p in q_params + k_params)
+  randomize_(geo, seed=5, geo_q=True)
+  with torch.no_grad():
+    assert rel(geo(feats, x_net, t, pack, geo=gp), geo(feats, x_net, t, pack, geo=gp[[1, 0, 3, 2]])) > 1e-4
+  with pytest.raises(ValueError, match="head dim"):
+    gd.geo_add(torch.zeros(2, 1, 4), torch.zeros(2, 1, 4), torch.zeros(2, 1, 8), torch.zeros(2, 1, 8))
+
+
+def test_speed_blocks_subset():
+  """blocks: mid / branch / a list: only those blocks have (and read) the channels; at init the baseline; refused without a middle."""
+  kw = LAYOUTS[3]
+  for blocks, want in (("mid", [False, False, True, True]), ("branch", [True, True, False, False]), ([0, 3], [True, False, False, True])):
+    g = {**PN, "blocks": blocks}
+    assert gdesc.normalize_geo_desc(g)["blocks"] == blocks
+    torch.manual_seed(0)
+    base = randomize_(gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw)).eval()
+    torch.manual_seed(0)
+    geo = gd.SplitBranchHead(FEAT, L, patch_size=PS, **SPL, **kw, geo_desc=g).eval()
+    geo.load_state_dict(base.state_dict(), strict=False)
+    assert [hasattr(b, "geo_ch") for b in list(geo.blocks) + list(geo.mid_blocks)] == want
+    feats, x_net, t = inputs(None, 4)
+    gp, hit = points_of()
+    pack = gd.PackIndex(gd.token_keep(hit, PS, "empty"))
+    with torch.no_grad():
+      assert rel(geo(feats, x_net, t, pack, geo=gp), base(feats, x_net, t, pack)) < 1e-6
+    randomize_(geo, seed=5, geo_q=True)
+    with torch.no_grad():
+      assert rel(geo(feats, x_net, t, pack, geo=gp), geo(feats, x_net, t, pack, geo=gp[[1, 0, 3, 2]])) > 1e-4
+  trunk = gd.DiffusionHead(FEAT, L, patch_size=PS, num_blocks=3, geo_desc={**GEO, "blocks": [1]})
+  assert [hasattr(b, "geo_proj") for b in trunk.trunk.blocks] == [False, True, False]
+  feats, x_net, t = inputs(trunk, 4)
+  g, hit = geo_of()
+  assert torch.isfinite(trunk(feats, x_net, t, gd.PackIndex(gd.token_keep(hit, PS, "empty")), geo=g)).all()
+  for bad in ({"blocks": "mid"}, {"blocks": [7]}):
+    with pytest.raises(ValueError):
+      gd.DiffusionHead(FEAT, L, patch_size=PS, num_blocks=3, geo_desc={**GEO, **bad})
+  for bad in ({"mode": "mul"}, {"blocks": "first"}, {"blocks": []}, {"blocks": [-1]}):
+    with pytest.raises(ValueError):
+      gdesc.normalize_geo_desc(bad)
