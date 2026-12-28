@@ -403,6 +403,13 @@ diffusion:
   # in_proj_image_dim and the noisy values to dim - in_proj_image_dim, separately, then concatenated)
   in_proj: shared
   in_proj_image_dim: null
+  # how the pixel-aligned image features enter the head (trunk and split_branches): concat (the token = [image projection | noise
+  # projection]: in_proj split's in_proj_image_dim / split_branches.image_dim, as before) | residual (the token = the noise
+  # projection only, to the full width (+ branch_embed), NO image at the input; the image enters only through x <- x + W_img img
+  # before every block's norm, a Linear(F, width) per block -- per branch in the branch blocks, mid_dim wide in the middle. The
+  # first block's map has nn.Linear's default init (the image reaches the output from step 0), every later one is zero-initialized.
+  # in_proj / in_proj_image_dim / image_dim not read; needs a projected token; no corrector)
+  image_inject: concat
   # the trunk's attention pattern: frame_ray_global (block i attends within its layer / along its ray / globally, i % 3) | global
   # (every block globally). The conditioning is per block position either way (FiLM + per-layer AdaLN at the frame positions). No
   # parameters change: checkpoints load either way
