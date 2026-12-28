@@ -504,6 +504,18 @@ diffusion:
                                  # scale 3 channels, 14 loss channels, no mean). A non-empty subset of offset, colour, scale
     opacity_loss_weight: 1.0     # each opacity loss channel's weight, the split x0 loss divided by the weights' sum (1: the plain mean;
                                  # opacity_in [colour] + 3: opacity's default share 3/16, (13 channels + 3 x opacity) / 16)
+    # branch identity in the attention (the JOINT branch blocks and mid shared's blocks only; never the merged middle; head dim
+    # stays 64). Defaults: the code before them, bit for bit. Not with geo_desc or the corrector.
+    branch_embed: true           # the learned per-branch embedding added at the head input; false: no parameter, nothing added
+    branch_rope: 0               # rotation pairs per head given to a branch axis: 0 (off) | 2 | 4. They are taken from the 2D
+                                 # position RoPE, its lowest frequencies first: 2 = row + column pair i=15 (channels 15/31, 47/63,
+                                 # 0.0133 rad/patch), 4 = also i=14 (14/30, 46/62, 0.0178 rad/patch). Those pairs then rotate by
+                                 # f * 2 pi branch / 4, not by position: their q . k depends only on the two tokens' branches
+    branch_rope_freqs: [1, 2]    # the branch pairs' harmonics f, cycled over the pairs (row, column, row, column); with 4 branches
+                                 # only 1 and 2 are distinct (3 = the conjugate of 1)
+    branch_bias: false           # true: a learned (query branch, key branch) logit bias per block and head, zero-initialized, in 4
+                                 # reserved channels per head (15, 31, 47, 63: the i=15 RoPE pairs); content q / k use the other 60
+                                 # (QK-norm over 60, RoPE unchanged on them); exact under flash (logit + B[a, b]); not with branch_rope
   # Correction Training (Ahn et al., arXiv 2610.14136; github.com/sunovivid/correction-training): a second head, the corrector C,
   # of the same kind as the denoiser D (diffusion.dim / in_proj / attention / film / readout / mask_attn, the same per-layer t
   # conditioning, image features (one backbone pass, shared), token packing and hit mask), num_blocks blocks of its own. Its token's

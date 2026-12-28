@@ -1687,7 +1687,9 @@ SPLIT_BRANCH_CHANNELS = 4
 SPLIT_OPACITY_BRANCHES = tuple(n for n, chans in SPLIT_BRANCHES if _O in chans)   # ("offset", "colour", "scale")
 SPLIT_DEFAULTS = dict(enabled=False, dim=1024, num_blocks=9, image_dim=256,   # diffusion.split_branches without the key: off
                       mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern="joint",
-                      opacity_in=SPLIT_OPACITY_BRANCHES, opacity_loss_weight=1.0)
+                      opacity_in=SPLIT_OPACITY_BRANCHES, opacity_loss_weight=1.0,
+                      branch_embed=True, branch_rope=0, branch_rope_freqs=(1, 2), branch_bias=False)
+SPLIT_BRANCH_ID_DEFAULTS = {k: SPLIT_DEFAULTS[k] for k in ("branch_embed", "branch_rope", "branch_rope_freqs", "branch_bias")}
 
 
 def normalize_opacity_in(spec):
@@ -1777,7 +1779,40 @@ def normalize_split_branches(s):
   out["opacity_loss_weight"] = float(s["opacity_loss_weight"])
   if not out["opacity_loss_weight"] > 0:
     raise ValueError(f"diffusion.split_branches.opacity_loss_weight must be > 0, got {out['opacity_loss_weight']}")
+  out.update(normalize_branch_id({k: s[k] for k in SPLIT_BRANCH_ID_DEFAULTS}))
   return out
+
+
+# branch identity in the attention (diffusion.split_branches.branch_rope / branch_bias): the RoPE pairs they take. rope_cos_sin's
+# layout: head channel c pairs with c + 16 within each 32-wide half (the first half rotates with the patch row, the second with the
+# column), pair i (c = i, i + 16 | 32 + i, 48 + i) at frequency 100 ** (-i / 16) rad per patch; i = 15 is the lowest (0.0133 rad /
+# patch, <= 0.47 rad over the 36-patch grid), i = 14 the next (0.0178). Order: row i=15, column i=15, row i=14, column i=14.
+BRANCH_ROPE_PAIRS = ((15, 31), (47, 63), (14, 30), (46, 62))
+BRANCH_BIAS_CHANNELS = (15, 31, 47, 63)   # branch_bias: the reserved channels (the i=15 pairs: closed under RoPE), one per key branch
+
+
+def normalize_branch_id(s):
+  """split_branches' branch_embed / branch_rope / branch_rope_freqs / branch_bias -> plain values (validated)."""
+  out = {"branch_embed": bool(s["branch_embed"]), "branch_rope": int(s["branch_rope"]),
+         "branch_rope_freqs": tuple(int(f) for f in s["branch_rope_freqs"]), "branch_bias": bool(s["branch_bias"])}
+  if out["branch_rope"] not in (0, 2, 4):
+    raise ValueError(f"diffusion.split_branches.branch_rope: 0 (off), 2 or 4 rotation pairs, got {out['branch_rope']}")
+  if not out["branch_rope_freqs"] or any(f < 1 for f in out["branch_rope_freqs"]):
+    raise ValueError(f"diffusion.split_branches.branch_rope_freqs: positive integers, got {out['branch_rope_freqs']}")
+  if out["branch_rope"] and out["branch_bias"]:
+    raise ValueError("diffusion.split_branches: branch_rope and branch_bias use the same RoPE pairs: one of them")
+  return out
+
+
+def branch_rope_tables(cos_r, sin_r, k, pairs, freqs):
+  """The position RoPE tables cos_r / sin_r (T, hd) -> per-branch tables (K, T, hd): the first `pairs` of BRANCH_ROPE_PAIRS
+  rotate by f * 2 pi j / K for branch j (f = freqs cycled over the pairs) instead of by position (the same angle at every row)."""
+  ch = torch.tensor([c for pr in BRANCH_ROPE_PAIRS[:pairs] for c in pr], device=cos_r.device)
+  f = torch.tensor([float(freqs[m % len(freqs)]) for m in range(pairs) for _ in range(2)], device=cos_r.device)
+  ang = f[None] * (2 * math.pi / k) * torch.arange(k, device=cos_r.device, dtype=torch.float32)[:, None]   # (K, 2 pairs)
+  cos_b, sin_b = cos_r[None].repeat(k, 1, 1), sin_r[None].repeat(k, 1, 1)
+  cos_b[:, :, ch], sin_b[:, :, ch] = ang.cos()[:, None].to(cos_r.dtype), ang.sin()[:, None].to(sin_r.dtype)
+  return cos_b, sin_b
 
 
 def _linear_init(k, fan_in, fan_out, bias=True):
@@ -1790,6 +1825,14 @@ def _linear_init(k, fan_in, fan_out, bias=True):
 def _bmm(x, w, b=None):
   """x (K, T, in) @ w (K, in, out) (+ b (K, out)) -> (K, T, out): one batched matmul for all branches."""
   return torch.bmm(x, w) if b is None else torch.baddbmm(b[:, None, :], x, w)   # (autocast casts all three)
+
+
+def _rope_rows(t, cos, sin):
+  """apply_rope's arithmetic with tables of t's leading shape: t (..., heads, hd), cos / sin (..., hd)."""
+  halves = t.unflatten(-1, (2, -1))
+  a, b = halves[..., : halves.shape[-1] // 2], halves[..., halves.shape[-1] // 2:]
+  rotated = torch.cat([-b, a], dim=-1).flatten(-2)
+  return t * cos.unsqueeze(-2) + rotated * sin.unsqueeze(-2)
 
 
 def _ln(x, w, b, eps=1e-5):
@@ -1843,6 +1886,30 @@ class SplitBlock(nn.Module):
     self.geo_res_w = nn.Parameter(torch.zeros(self.k, geo_dim, d))
     self.geo_res_b = nn.Parameter(torch.zeros(self.k, d))
 
+  def add_branch_bias(self, n_branches):
+    """diffusion.split_branches.branch_bias: branch_bias (heads, n_branches, n_branches), zero-initialized (no random stream used):
+    the logit of a query of branch a and a key of branch b gets + branch_bias[h, a, b]. The head's channels BRANCH_BIAS_CHANNELS
+    are reserved for it: the content q / k use the other hd - 4 (the QK-norm over those, RoPE on the full channel layout), the
+    reserved q / k channels then carry the bias (_bias_qk). qkv_w keeps its shape (the reserved channels' q / k columns and
+    q_norm / k_norm entries are unused: zero gradient)."""
+    if n_branches > len(BRANCH_BIAS_CHANNELS):
+      raise ValueError(f"branch_bias: at most {len(BRANCH_BIAS_CHANNELS)} branches, got {n_branches}")
+    self.branch_bias = nn.Parameter(torch.zeros(self.num_heads, n_branches, n_branches))
+
+  def _bias_qk(self, q, k, rows):
+    """branch_bias: q, k (K', T', heads, hd) after RoPE (the reserved channels 0) -> with the reserved channels filled: q's =
+    sqrt(hd) B[h, a, :], k's = one-hot(b), so the attention's q . k / sqrt(hd) gains exactly B[h, a, b] (sqrt(64) = 8: exact in
+    bf16). rows: the rows' branches (T',) (mid shared: one stack, joint row order) or None (the stack index is the branch)."""
+    hd, nb = q.shape[-1], self.branch_bias.shape[1]
+    ch = torch.tensor(BRANCH_BIAS_CHANNELS[:nb], device=q.device)
+    qt = q.new_zeros(nb, self.num_heads, hd).float()
+    qt[:, :, ch] = self.branch_bias.float().permute(1, 0, 2) * hd ** 0.5                     # (a, heads, b) at channel b
+    kt = torch.zeros(nb, hd, device=q.device)
+    kt[torch.arange(nb, device=q.device), ch] = 1.0
+    if rows is None:
+      return q + qt[:, None].to(q.dtype), k + kt[:, None, None].to(k.dtype)
+    return q + qt[rows][None].to(q.dtype), k + kt[rows][None, :, None].to(k.dtype)
+
   @property
   def has_geo(self):
     """The block reads the descriptors (q / k channels and / or the residual map)."""
@@ -1859,15 +1926,39 @@ class SplitBlock(nn.Module):
       qg, kg = (F.pad(z, (0, 0, 0, self.num_heads - self.geo_heads)) for z in (qg, kg))
     return qg, kg
 
-  def qkv(self, h, cos_r, sin_r):
-    """h (K, T, D) -> q, k, v (K, T, heads, hd): the projection, the QK-norm, RoPE at the rows' patch positions (cos_r (T, hd))."""
+  def qkv(self, h, cos_r, sin_r, rows=None):
+    """h (K, T, D) -> q, k, v (K, T, heads, hd): the projection, the QK-norm, RoPE at the rows' patch positions (cos_r (T, hd), or
+    per branch (K, T, hd): split_branches.branch_rope). branch_bias: the QK-norm over the content channels only, the reserved
+    ones 0 through RoPE, then filled (_bias_qk; rows: the rows' branches or None)."""
     kk, t, d = h.shape
     q, k, v = _bmm(h, self.qkv_w).reshape(kk, t, 3, self.num_heads, d // self.num_heads).unbind(2)
-    q, k = _ln(q, self.q_norm_w, self.q_norm_b), _ln(k, self.k_norm_w, self.k_norm_b)
-    return apply_rope(q, cos_r, sin_r), apply_rope(k, cos_r, sin_r), v
+    if hasattr(self, "branch_bias"):
+      q, k = self._content_ln(q, self.q_norm_w, self.q_norm_b), self._content_ln(k, self.k_norm_w, self.k_norm_b)
+    else:
+      q, k = _ln(q, self.q_norm_w, self.q_norm_b), _ln(k, self.k_norm_w, self.k_norm_b)
+    if cos_r.dim() == 3:   # (per-branch tables (K, T, hd): apply_rope's own arithmetic, the tables broadcast over the heads)
+      q, k = (_rope_rows(z, cos_r, sin_r) for z in (q, k))
+    else:
+      q, k = apply_rope(q, cos_r, sin_r), apply_rope(k, cos_r, sin_r)
+    if hasattr(self, "branch_bias"):
+      q, k = self._bias_qk(q, k, rows)
+    return q, k, v
 
-  def forward(self, x, cos_r, sin_r, adaln, seg, cu, max_len, geo=None):
+  @staticmethod
+  def _content_ln(z, w, b):
+    """branch_bias's QK-norm: LayerNorm (per-branch affine w, b (K, hd)) over the content channels of z (K, T, heads, hd), every
+    channel but BRANCH_BIAS_CHANNELS (= position 15 of each 16-chunk), which come out 0."""
+    kk, hd = w.shape
+    c = lambda x: x.unflatten(-1, (hd // 16, 16))[..., :15].flatten(-2)                     # (..., hd) -> (..., hd - hd / 16)
+    if hd != 64:
+      raise ValueError(f"branch_bias: heads of 64 (the reserved RoPE channels), got {hd}")
+    zc = F.layer_norm(c(z), (hd - 4,), eps=1e-5) * c(w)[:, None, None] + c(b)[:, None, None]
+    return F.pad(zc.unflatten(-1, (4, 15)), (0, 1)).flatten(-2)
+
+  def forward(self, x, cos_r, sin_r, adaln, seg, cu, max_len, geo=None, rows=None):
     """geo (diffusion.geo_desc): the rows' descriptors (T, G), appended to q / k after RoPE (geo_qk, geo_augment), or None.
+    rows (branch_bias, a K = 1 stack over the joint row order: mid shared): the rows' branches (T,); None: the stack index.
+    cos_r / sin_r: (T, hd), or per branch (K, T, hd) (branch_rope).
     x (K, T, D) packed rows (PackIndex order); adaln (K, N, 6, D), seg (T,): row i of branch j is modulated by adaln[j, seg[i]];
     cu / max_len: the samples' segments of the JOINT row order (K * PackIndex.cu_global): row i of branch j is joint row K i + j,
     so a sample's K * T_b rows are contiguous. attn branch: cu / max_len are the (branch, sample) segments of the BRANCH-MAJOR
@@ -1880,7 +1971,7 @@ class SplitBlock(nn.Module):
     mod = self.modulation[:, None] + adaln.float()                                           # (K, N, 6, D)
     row = lambda i: mod[:, :, i][:, seg]                                                     # (K, T, D)
     h = (_ln(x, self.norm1_w, self.norm1_b).float() * (1 + row(1)) + row(0)).to(x.dtype)
-    q, k, v = self.qkv(h, cos_r, sin_r)
+    q, k, v = self.qkv(h, cos_r, sin_r, rows)
     hd = d // self.num_heads
     qg = kg = None
     if geo is not None:   # the geometry channels, (K, T, heads, dim) each, put through the joint / flat reshapes as q / k
@@ -1934,10 +2025,18 @@ class SplitBranchHead(nn.Module):
   def __init__(self, feature_dim, num_layers, patch_size=14, dim=1024, num_blocks=9, image_dim=256, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
                mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None, opacity_in=None,
-               geo_desc=None):
+               geo_desc=None, branch_embed=True, branch_rope=0, branch_rope_freqs=(1, 2), branch_bias=False):
     """geo_desc (diffusion.geo_desc; None / disabled: off, no parameter): every branch block and middle block gets the geometry
     channels (SplitBlock.add_geo_desc; every branch token of a patch, and its merged / shared middle token, shares the patch's
-    descriptor), built last on a forked CPU RNG; forward then needs `geo`."""
+    descriptor), built last on a forked CPU RNG; forward then needs `geo`.
+    Branch identity (diffusion.split_branches; the defaults: as before, bit for bit), in the JOINT branch blocks and mid shared's
+    blocks (their rows carry a branch; never mid merged's, nor attn branch / patch blocks):
+      branch_embed  False: no input branch embedding (no parameter; its init numbers are still drawn, so every other parameter
+                    inits as with it)
+      branch_rope   0 | 2 | 4 of each head's 32 RoPE pairs (BRANCH_ROPE_PAIRS: the lowest position frequencies) rotate by
+                    f * 2 pi j / K for branch j instead of by position (f: branch_rope_freqs cycled); no parameter
+      branch_bias   a learned (heads, K, K) logit bias per such block (SplitBlock.add_branch_bias: zero-init, 4 reserved channels
+                    per head, the content on the other 60)"""
     super().__init__()
     if mid not in SPLIT_MIDS:
       raise ValueError(f"mid must be one of {SPLIT_MIDS}, got {mid!r}")
@@ -1968,7 +2067,12 @@ class SplitBranchHead(nn.Module):
       self.register_buffer("opacity_in_mask", self._opacity_mask(self.opacity_in))
     self.in_image_w, self.in_image_b = _linear_init(k, feature_dim, image_dim)
     self.in_noise_w, self.in_noise_b = _linear_init(k, self.noise_dim, self.dim - image_dim)
-    self.branch_embed = nn.Parameter(0.02 * torch.randn(k, self.dim))
+    embed = 0.02 * torch.randn(k, self.dim)   # (drawn either way: the random stream after it the same)
+    if branch_embed:
+      self.branch_embed = nn.Parameter(embed)
+    bid = normalize_branch_id({"branch_embed": branch_embed, "branch_rope": branch_rope, "branch_rope_freqs": branch_rope_freqs,
+                               "branch_bias": branch_bias})
+    self.branch_rope, self.branch_rope_freqs, self.branch_bias = bid["branch_rope"], bid["branch_rope_freqs"], bid["branch_bias"]
     self.time_embed = nn.Sequential(nn.Linear(t_embed_channels, self.dim), nn.SiLU(), nn.Linear(self.dim, self.dim))
     self.time_proj_w, self.time_proj_b = _linear_init(k, self.dim, 6 * self.dim)
     self.layer_embed = nn.Parameter(torch.randn(k, num_layers, self.dim))   # (nn.Embedding's N(0, 1) init)
@@ -2004,8 +2108,17 @@ class SplitBranchHead(nn.Module):
         self.merge = nn.Linear(k * self.dim, self.mid_dim)
         self.unmerge_w = nn.Parameter(torch.zeros(k, self.mid_dim, self.dim))
         self.unmerge_b = nn.Parameter(torch.zeros(k, self.dim))
+    if self.branch_bias:   # (zeros: no random stream used)
+      for block in self.blocks:
+        if block.attn == "joint":
+          block.add_branch_bias(k)
+      if mid == "shared":
+        for block in self.mid_blocks:
+          block.add_branch_bias(k)
     gd = geo_desc_mod.normalize_geo_desc(geo_desc)
     self.geo_desc = gd["enabled"]
+    if self.geo_desc and (self.branch_rope or self.branch_bias):
+      raise ValueError("SplitBranchHead: geo_desc with branch_rope / branch_bias: not implemented (refused)")
     if self.geo_desc:   # (last: every other parameter's init unchanged)
       heads = gd["heads"]
       with torch.random.fork_rng(devices=[]):
@@ -2060,18 +2173,22 @@ class SplitBranchHead(nn.Module):
       return torch.utils.checkpoint.checkpoint(block, *args, use_reentrant=False)
     return block(*args)
 
-  def _middle(self, x, pack, cos_r, sin_r, ad_mid, geo=None):
+  def _middle(self, x, pack, cos_r, sin_r, ad_mid, geo=None, cos_b=None, sin_b=None):
     """The middle (mid shared | merged) on the branch rows x (K, T, D) -> (K, T, D).
     shared: every branch's rows through the same K = 1 blocks, as ONE sequence in the joint row order (row i of branch j is row
             K i + j: the attention segments are the branch blocks' K * cu_global), RoPE at each row's patch; no FiLM
     merged: per kept token, its K branch tokens concatenated -> Linear(K D, mid_dim) -> the mid_dim blocks over the T merged rows
-            (cu_global) -> per branch a zero-initialized Linear(mid_dim, D) ADDED to its branch token; no FiLM"""
+            (cu_global) -> per branch a zero-initialized Linear(mid_dim, D) ADDED to its branch token; no FiLM
+    cos_b / sin_b (K, T, hd): branch_rope's per-branch tables (shared only); None: the position tables."""
     kk, t, d = x.shape
     b, l = pack.B, pack.L
     a_frame, a_mean = ad_mid.reshape(1, b * l, 6, self.mid_dim), ad_mid.mean(2)
     if self.mid == "shared":
       h = x.transpose(0, 1).reshape(1, t * kk, d)
-      cj, sj = cos_r.repeat_interleave(kk, 0), sin_r.repeat_interleave(kk, 0)
+      if cos_b is None:
+        cj, sj = cos_r.repeat_interleave(kk, 0), sin_r.repeat_interleave(kk, 0)
+      else:   # (the joint row order: row K i + j = row i of branch j)
+        cj, sj = (z.transpose(0, 1).reshape(t * kk, z.shape[-1]) for z in (cos_b, sin_b))
       seg_f, seg_b = pack.frame.repeat_interleave(kk), pack.b.repeat_interleave(kk)
       cu, mx = pack.cu_global * kk, pack.max_global * kk
       gj = None if geo is None else geo.repeat_interleave(kk, 0)                             # the joint row order's
@@ -2079,9 +2196,12 @@ class SplitBranchHead(nn.Module):
       h = self.merge(x.transpose(0, 1).reshape(t, kk * d))[None]                            # (1, T, mid_dim)
       cj, sj, seg_f, seg_b, cu, mx = cos_r, sin_r, pack.frame, pack.b, pack.cu_global, pack.max_global
       gj = geo
+    rows = (torch.arange(t * kk, device=x.device) % kk) if self.mid == "shared" and self.branch_bias else None
     for block, cond in zip(self.mid_blocks, self.mid_cond):
       a, seg = (a_frame, seg_f) if cond == "frame" else (a_mean, seg_b)
       extra = () if gj is None or not block.has_geo else (gj,)   # (geo_desc.blocks: only the blocks that read it)
+      if rows is not None:   # (branch_bias: geo_desc refused, so geo is None)
+        extra = (None, rows)
       h = self._run(block, h, cj, sj, a, seg, cu, mx, *extra, checkpoint=self.checkpoint_mid)
     if self.mid == "shared":
       return h.reshape(t, kk, d).transpose(0, 1)
@@ -2119,10 +2239,15 @@ class SplitBranchHead(nn.Module):
     gx = () if rows_g is None else (rows_g,)
     img = _bmm(rows_f[None].expand(self.k, -1, -1), self.in_image_w, self.in_image_b)
     noise = _bmm(rows_x.to(rows_f.dtype), self.in_noise_w, self.in_noise_b)
-    x = torch.cat([img, noise], dim=-1) + self.branch_embed[:, None].to(img.dtype)          # (K, T, D)
+    x = torch.cat([img, noise], dim=-1)                                                     # (K, T, D)
+    if hasattr(self, "branch_embed"):
+      x = x + self.branch_embed[:, None].to(img.dtype)
 
     cos, sin = self._rope_tables(int(round(p ** 0.5)), x.device)
     cos_r, sin_r = cos[pack.p], sin[pack.p]
+    cos_b = sin_b = None
+    if self.branch_rope:   # the joint blocks' (and mid shared's) per-branch tables (K, T, hd)
+      cos_b, sin_b = branch_rope_tables(cos_r, sin_r, self.k, self.branch_rope, self.branch_rope_freqs)
     gamma, beta = self.films()
     gamma, beta = gamma[:, pack.l], beta[:, pack.l]                                          # (K, T, D)
     if self.mid == "none":
@@ -2138,15 +2263,16 @@ class SplitBranchHead(nn.Module):
       segs = {"joint": (cu, mx), "patch": (cu, mx)}
     for i, (block, cond) in enumerate(zip(self.blocks, self.cond)):
       if i == self.n_in and self.mid != "none":
-        x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g)
+        x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g, cos_b, sin_b)
       if cond == "frame":
         x = x * (1 + gamma) + beta
         a, seg = ad_frame, pack.frame
       else:
         a, seg = ad_mean, pack.b
-      x = self._run(block, x, cos_r, sin_r, a, seg, *segs[block.attn], *(gx if block.has_geo else ()))
+      cr, sr = (cos_b, sin_b) if cos_b is not None and block.attn == "joint" else (cos_r, sin_r)
+      x = self._run(block, x, cr, sr, a, seg, *segs[block.attn], *(gx if block.has_geo else ()))
     if self.mid != "none" and self.n_in == len(self.blocks):   # (out_blocks 0: the middle last)
-      x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g)
+      x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g, cos_b, sin_b)
     y = _bmm(x, self.out_w, self.out_b)                                                      # (K, T, 4 patch^2)
     grid = int(round(p ** 0.5))
     y = pack.scatter(y.transpose(0, 1))                                                      # (B, L, P, K, 4 patch^2)
@@ -2331,6 +2457,7 @@ class GSDiffusionModel(nn.Module):
         checkpoint_activations=bool(d.get("checkpoint_activations", False)),
         layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
         attn_pattern=split["attn_pattern"], opacity_in=split["opacity_in"], geo_desc=self.geo_desc_cfg,
+        **{k: split[k] for k in SPLIT_BRANCH_ID_DEFAULTS},
         **({} if split["mid"] == "none" else {k: split[k] for k in ("mid", "in_blocks", "mid_blocks", "mid_dim", "out_blocks")}))
     else:
       self.head = DiffusionHead(
@@ -2348,6 +2475,9 @@ class GSDiffusionModel(nn.Module):
                             ("schedule.fixed_t", d.schedule.get("fixed_t") is not None)) if v]
       if bad:
         raise SystemExit(f"diffusion.corrector: not with {bad}")
+      if self.split_branches and any(split[k] != normalize_branch_id(SPLIT_BRANCH_ID_DEFAULTS)[k] for k in SPLIT_BRANCH_ID_DEFAULTS):
+        raise SystemExit("diffusion.corrector with split_branches.branch_embed / branch_rope / branch_bias not at their defaults: "
+                         "not implemented (refused)")
       if self.corrector_cfg["split"] is not None and not self.split_branches:
         raise SystemExit("diffusion.corrector.split: only with diffusion.split_branches (the single trunk's corrector: "
                          "corrector.num_blocks)")
