@@ -16,6 +16,10 @@ with more work per GPU step and the CPU stages taken off the GPU's path. Through
   - CPU stages overlapped: the merge (cluster_slots, ~20 s / mesh) of the next group runs in a spawned worker process, the next
     group's views are read on a thread, the grid files (+ regression.json order, DONE) are written on a writer thread.
   - batch.procs > 1: that many worker processes on this GPU, each over a disjoint share of the meshes (then the pack, once).
+  - OOM retry: a combined fit (or a fine-tune batch) that raises torch.OutOfMemoryError is dropped, its GPU memory freed, and the
+    same meshes (views) are fitted again as two halves (4 -> 2+2 -> 1 each), recursively; only a single mesh (view) that still
+    OOMs alone raises. A smaller batch is the same fit (per-mesh / per-view streams and gradients), and each half's outputs are
+    written as soon as it finishes (combined.npz per mesh), so a kill mid-retry resumes like any other kill.
 loss.background: black or color (production: color); noise is not batched (use fit_anchored.py).
 
 Outputs and resume: exactly dataset-builder's fit_anchored.py shard mode -- <output_dir>/grids_sparse/mesh<M>_view<V>.h5 (written
@@ -30,6 +34,7 @@ Library: fit_shard(cfg) (the builder's fit_anchored.fit_shard, cfg = fit_anchore
 """
 
 import concurrent.futures as cf
+import gc
 import glob
 import json
 import logging
@@ -607,6 +612,45 @@ def _timed(h, stage, sec):
   an.write_json_atomic(p, t)
 
 
+def _free_gpu(device):
+  gc.collect()
+  if device.type == "cuda":
+    torch.cuda.empty_cache()
+
+
+def split_on_oom(items, run, what, device, on_oom=None):
+  """run(items); on torch.OutOfMemoryError with more than one item: free the GPU memory of the failed attempt (its frames are
+  released when the except block ends: gc + empty_cache only after it), log, call on_oom(items, seconds of the failed attempt),
+  then split_on_oom on each half of items, in order. A single item that OOMs re-raises (the fatal fit error)."""
+  t0 = time.time()
+  try:
+    run(items)
+    return
+  except torch.OutOfMemoryError as e:
+    if len(items) <= 1:
+      raise
+    err = str(e).split("\n")[0][:300]
+  _free_gpu(device)
+  k = (len(items) + 1) // 2
+  parts = [list(items[:k]), list(items[k:])]
+  log.warning("OOM in %s %s; retrying as %s (%s)", what, list(items), ",".join(str(x) for x in parts), err)
+  if on_oom is not None:
+    on_oom(items, time.time() - t0)
+  for x in parts:
+    split_on_oom(x, run, what, device, on_oom)
+
+
+def _pen_marks(pens):
+  """the in-memory penalty logs' lengths (SmoothPenalty / ScaleReg .log, .pair_log), to drop a failed attempt's entries"""
+  return [(lst, len(lst)) for p in (pens or []) for lst in (getattr(p, "log", None), getattr(p, "pair_log", None))
+          if isinstance(lst, list)]
+
+
+def _pen_reset(marks):
+  for lst, n in marks:
+    del lst[n:]
+
+
 # ---------------------------------------------------------------------------------------------------------------- per group
 
 def run_group(hs, cfg, bc, steps_fn, device, writer):
@@ -621,6 +665,8 @@ def run_group(hs, cfg, bc, steps_fn, device, writer):
       h["setup"]["smooth"] = {**OmegaConf.to_container(cfg.smooth, resolve=True), "lams": lams}
       sp = an.SmoothPenalty(h["views"], lams, h["cfg"], device)
       pens.append(sp)
+      log.info("mesh %d smoothness penalty on: lam per view %.3g..%.3g, ramp %.2f, finetune %s", h["M"], min(lams), max(lams),
+               float(cfg.smooth.ramp), bool(cfg.smooth.finetune))
       if bool(cfg.smooth.finetune):
         ft_pens.append(sp)
     if an.scale_reg_active(cfg):
@@ -645,22 +691,36 @@ def run_group(hs, cfg, bc, steps_fn, device, writer):
                 {"labels_sha1": h["digest"], "n_anchors": len(h["anchors"]["pos"]), **h["setup"]})
       h["params"] = {k: torch.tensor(z[k], device=device) for k in an.PARAM_KEYS}
   need = [h for h in hs if "params" not in h]
-  if need:
+  by_m = {h["M"]: h for h in need}
+
+  def combined(ms):
+    sub = [by_m[M] for M in ms]
+    marks = _pen_marks([p for h in sub for p in (h["smooth"] or [])])
     _sync(device); t0 = time.time()
-    log.info("combined fit of meshes %s (anchors %s, B=%d)", [h["M"] for h in need], [len(h["anchors"]["pos"]) for h in need],
-             len(need))
-    res = fit_combined_b([{"anchors": h["anchors"], "cams": h["cams"]} for h in need], cfg, [h["scene_extent"] for h in need],
-                         steps_fn, device, log_every=int(cfg.log_every), sched=bc.get("combined_lr_schedule"),
-                         smooths=[h["smooth"] for h in need], fast_penalty=bool(bc.get("fast_penalty", False)))
+    log.info("combined fit of meshes %s (anchors %s, B=%d)", ms, [len(h["anchors"]["pos"]) for h in sub], len(sub))
+    try:
+      res = fit_combined_b([{"anchors": h["anchors"], "cams": h["cams"]} for h in sub], cfg, [h["scene_extent"] for h in sub],
+                           steps_fn, device, log_every=int(cfg.log_every), sched=bc.get("combined_lr_schedule"),
+                           smooths=[h["smooth"] for h in sub], fast_penalty=bool(bc.get("fast_penalty", False)))
+    except torch.OutOfMemoryError:
+      _pen_reset(marks)
+      raise
     _sync(device); sec = time.time() - t0
-    for h, (params, photo, loss) in zip(need, res):
+    for h, (params, photo, loss) in zip(sub, res):
       h["params"] = params
       an.save_npz_atomic(h["combined_path"], labels_sha1=h["digest"], n_anchors=len(h["anchors"]["pos"]),
                          setup=json.dumps(h["setup"]), photom=photo, loss=loss, **{k: v.cpu().numpy() for k, v in params.items()})
       with open(os.path.join(h["state"], "combined.done"), "w") as f:
         f.write(h["digest"] + "\n")
-      _timed(h, "combined", sec / len(need))
-    log.info("combined fit of %d meshes: %.1f s (%.1f s / mesh)", len(need), sec, sec / len(need))
+      _timed(h, "combined", sec / len(sub))
+    log.info("combined fit of %d meshes: %.1f s (%.1f s / mesh)", len(sub), sec, sec / len(sub))
+
+  def wasted(ms, sec):   # the failed attempt's GPU time, charged to its meshes' combined time
+    for M in ms:
+      _timed(by_m[M], "combined", sec / len(ms))
+
+  if need:
+    split_on_oom([h["M"] for h in need], combined, "combined fit of meshes", device, wasted)
   for h in hs:
     finetune_mesh(h, cfg, bc, steps_fn, device, writer)
 
@@ -679,20 +739,29 @@ def finetune_mesh(h, cfg, bc, steps_fn, device, writer):
   sizes = [int(counts[h["train"].index(v)]) for v in todo]
   meta = {"mesh_index": M, "mesh_path": h["mesh_path"]}
   reg = h["reg"]
-  for bi in batches_of(sizes, int(bc["finetune"]), float(bc["max_gaussians"])):
-    vs = [todo[i] for i in bi]
+
+  def batch(vs):   # one fine-tune batch: GPU work first (an OOM leaves nothing written), then the regression scores + grids
     js = [h["train"].index(v) for v in vs]
-    flats = [an.view_params(h["params"], pos_t, torch.as_tensor(labels[j], device=device),
-                            torch.as_tensor(levels[j], device=device)) for j in js]
-    fb = FlatBatch(flats, device)
-    del flats
+    marks = _pen_marks(h["ft_pens"])
+    try:
+      flats = [an.view_params(h["params"], pos_t, torch.as_tensor(labels[j], device=device),
+                              torch.as_tensor(levels[j], device=device)) for j in js]
+      fb = FlatBatch(flats, device)
+      del flats
+      if h["regression"]:
+        sh = heldout_psnr_b(fb, h["held_cams"])
+      photo = finetune_b(fb, h["cams"], mcfg, h["scene_extent"], [[int(cfg.seed), M, v] for v in vs], steps_fn, h["ft_pens"],
+                         js, fast_penalty=bool(bc.get("fast_penalty", False)))
+      if h["regression"]:
+        ft = heldout_psnr_b(fb, h["held_cams"])
+      params_nps = [an.flat_numpy(fb.flat_of(b)) for b in range(fb.B)]
+      fls = [float(fb.loss_log[-1, b]) if len(photo) else float("nan") for b in range(fb.B)]
+      B_, Nmax = fb.B, fb.Nmax
+      del fb
+    except torch.OutOfMemoryError:
+      _pen_reset(marks)
+      raise
     if h["regression"]:
-      sh = heldout_psnr_b(fb, h["held_cams"])
-    sm = h["ft_pens"]
-    photo = finetune_b(fb, h["cams"], mcfg, h["scene_extent"], [[int(cfg.seed), M, v] for v in vs], steps_fn, sm, js,
-                       fast_penalty=bool(bc.get("fast_penalty", False)))
-    if h["regression"]:
-      ft = heldout_psnr_b(fb, h["held_cams"])
       for b, v in enumerate(vs):
         reg.setdefault("shared", {})[str(v)] = float(sh[b])
         reg.setdefault("finetuned", {})[str(v)] = float(ft[b])
@@ -703,14 +772,15 @@ def finetune_mesh(h, cfg, bc, steps_fn, device, writer):
                "level_counts": torch.bincount(lv, minlength=L).tolist()}
       config = fa._view_config(mcfg, h["hdf5_path"], h["rows"], h["train"], h["held"], v, "finetune",
                                int(cfg.combined.steps) + int(cfg.finetune.steps), extra)
-      params_np = an.flat_numpy(fb.flat_of(b))
       view = {k: h["views"][j][k] for k in ("u", "v", "layer", "valid")}   # (the views are freed before the writer gets here)
-      writer.submit(lambda name=h["name"][v], view=view, params_np=params_np, config=config, se=h["scene_extent"],
-                    fl=float(fb.loss_log[-1, b]) if len(photo) else float("nan"):
+      writer.submit(lambda name=h["name"][v], view=view, params_np=params_nps[b], config=config, se=h["scene_extent"],
+                    fl=fls[b]:
                     an.write_view(str(cfg.output_dir), name, params_np, view, meta, config, se, fl, bool(cfg.save_dense)))
-    log.info("mesh %d views %s fine-tuned (B=%d, Nmax=%d)%s", M, vs, fb.B, fb.Nmax,
+    log.info("mesh %d views %s fine-tuned (B=%d, Nmax=%d)%s", M, vs, B_, Nmax,
              f", held-out PSNR mean {np.mean(ft):.3f}" if h["regression"] else "")
-    del fb
+
+  for bi in batches_of(sizes, int(bc["finetune"]), float(bc["max_gaussians"])):
+    split_on_oom([todo[i] for i in bi], batch, f"fine-tune of mesh {M} views", device)
   sec = time.time() - t0
   train, regression, reg_path, state = h["train"], h["regression"], h["reg_path"], h["state"]
 
@@ -799,8 +869,8 @@ def run_worker(cfg, meshes):
       n_done += len(hs)
       el = time.time() - t_start
       log.info("worker: %d meshes in %.0f s (%.1f s / mesh, %.1f meshes/h)", n_done, el, el / n_done, 3600 * n_done / el)
-      for h in hs:   # free the GPU tensors
-        for k in ("cams", "held_cams", "params", "views", "held_views"):
+      for h in hs:   # free the GPU tensors (the penalties hold every view's slot / pair tables) and the host anchors: `heads`
+        for k in ("cams", "held_cams", "params", "views", "held_views", "smooth", "ft_pens", "anchors"):   # keeps h to the end
           h.pop(k, None)
       tw = time.time()
   finally:

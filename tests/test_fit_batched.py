@@ -361,8 +361,7 @@ def test_e2e_driver_equals_fit_anchored(toy, tmp_path, fast, smooth, fastpen):
   for M in range(3):
     ref_sm = {"smooth": {"lam_views": lam_of[M]}} if smooth == "per_mesh" else sm
     c = _e2e_cfg(h5, ref_root, mesh_index=M, **ref_sm)
-    for k in ("mesh_indices", "packed", "batch"):
-      c.pop(k)
+    c.pop("batch")   # (mesh_indices / packed stay null: fit_anchored's single-mesh mode)
     fa.main.__wrapped__(c)
   cfg = _e2e_cfg(h5, bat_root, mesh_indices="all", packed=str(tmp_path / "grids.h5"),
                  batch={"meshes": 2, "finetune": 2, "fast_step": fast, "compile": False, "prefetch": True, "fast_penalty": fastpen},
@@ -418,3 +417,230 @@ def test_e2e_resume_mixed_state(toy, tmp_path):
     assert (root / "_anchored" / f"mesh{M}" / "DONE").exists()
   assert (root / "grids_sparse" / "mesh1_view2.h5").exists()
   assert all(os.path.getmtime(p) == t for p, t in before.items())   # DONE mesh untouched
+
+
+# ------------------------------------------------------------------------------------- OOM retry (CPU, toy, injected OOMs)
+
+class _FakeOOM:
+  """injects torch.OutOfMemoryError into the batched fits: a rasterize call with more than `combined_max` meshes (combined fit)
+  / `finetune_max` grids (fine-tune, held-out PSNR) raises, after `after` calls of that attempt went through (mid-fit). Keeps
+  weakrefs to the failed attempt's tensors (checked dead at the next attempt: the retry freed them) and the B of every attempt.
+  kill(stage, B, meshes) -> True: raise a non-OOM error at that attempt's start (a preemption)."""
+
+  def __init__(self, monkeypatch, combined_max=None, finetune_max=None, after=2, kill=None):
+    import weakref
+    self.combined_max, self.finetune_max, self.after, self.kill = combined_max, finetune_max, after, kill
+    self.stage, self.calls, self.refs, self.attempts, self.ooms = None, 0, [], [], 0
+    orig_c, orig_f, orig_h, orig_r = fb.fit_combined_b, fb.finetune_b, fb.heldout_psnr_b, fb.rasterize
+
+    def enter(stage, B, meshes=None):
+      import gc
+      gc.collect()
+      assert all(r() is None for r in self.refs), "the failed attempt's tensors are still alive"
+      self.stage, self.calls = stage, 0
+      if stage != "heldout":
+        self.attempts.append((stage, B))
+      if self.kill is not None and self.kill(stage, B, meshes):
+        raise RuntimeError("killed (injected)")
+
+    def c(jobs, *a, **k):
+      enter("combined", len(jobs), [j["anchors"]["mesh"] for j in jobs])
+      return orig_c(jobs, *a, **k)
+
+    def f(batch, *a, **k):
+      enter("finetune", batch.B)
+      return orig_f(batch, *a, **k)
+
+    def h(batch, *a, **k):
+      enter("heldout", batch.B)
+      return orig_h(batch, *a, **k)
+
+    def r(means, *a):
+      self.calls += 1
+      lim = self.combined_max if self.stage == "combined" else self.finetune_max
+      if lim is not None and means.shape[0] > lim and self.calls > self.after:
+        self.refs.append(weakref.ref(means))
+        self.ooms += 1
+        raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 20.00 MiB (injected)")
+      return orig_r(means, *a)
+
+    monkeypatch.setattr(fb, "fit_combined_b", c)
+    monkeypatch.setattr(fb, "finetune_b", f)
+    monkeypatch.setattr(fb, "heldout_psnr_b", h)
+    monkeypatch.setattr(fb, "rasterize", r)
+    orig_load = fb.load_mesh
+
+    def load(hd, fut=None):   # tag the anchors with their mesh (for kill)
+      hd = orig_load(hd, fut)
+      hd["anchors"]["mesh"] = hd["M"]
+      return hd
+    monkeypatch.setattr(fb, "load_mesh", load)
+
+
+def _oom_cfg(h5, out, n_mesh, smooth=0.0, fastpen=False, **kw):
+  return _e2e_cfg(h5, out, mesh_indices=list(range(n_mesh)), smooth={"lam": smooth, "ramp": 0.3},
+                  batch={"meshes": 4, "finetune": 4, "fast_step": True, "compile": False, "prefetch": False,
+                         "fast_penalty": fastpen}, **kw)
+
+
+def _assert_same_fit(root_a, root_b, meshes, smooth):
+  import grid_io
+  for M in meshes:
+    sa, sb = root_a / "_anchored" / f"mesh{M}", root_b / "_anchored" / f"mesh{M}"
+    assert (sa / "DONE").exists() and (sb / "DONE").exists()
+    ra, rb = json.load(open(sa / "regression.json")), json.load(open(sb / "regression.json"))
+    for k in ("shared", "finetuned"):
+      assert sorted(ra[k]) == sorted(rb[k])
+      for v in ra[k]:
+        assert abs(ra[k][v] - rb[k][v]) < 1e-3, (M, k, v, ra[k][v], rb[k][v])
+    assert sorted(json.load(open(sa / "timing.json"))) == sorted(json.load(open(sb / "timing.json")))
+    for v in range(4):
+      ga = grid_io.read_grid(str(root_a / "grids_sparse" / f"mesh{M}_view{v}.h5"))
+      gb = grid_io.read_grid(str(root_b / "grids_sparse" / f"mesh{M}_view{v}.h5"))
+      assert np.array_equal(ga.valid, gb.valid)
+      for k in ga.rows:
+        tol = 5e-2 if (smooth and k == "gaussian_quats") else 2e-4   # (see test_e2e_driver_equals_fit_anchored)
+        assert np.allclose(ga.rows[k], gb.rows[k], atol=tol), (M, v, k, np.abs(ga.rows[k] - gb.rows[k]).max())
+
+
+@pytest.mark.parametrize("smooth,fastpen", [(0.0, False), (0.5, True), (0.5, False)])
+def test_oom_retry_splits_to_single_and_equals_a_normal_fit(toy, tmp_path, monkeypatch, caplog, smooth, fastpen):
+  """every attempt with more than one mesh / grid OOMs mid-fit: the combined fit goes 4 -> 2+2 -> 1 each, every fine-tune batch
+  4 -> 2+2 -> 1 each; the failed attempts' tensors are freed before each retry, every mesh ends DONE, and the grids, scores and
+  timing keys are those of the same fit without OOMs."""
+  import logging
+  import re
+  h5 = tmp_path / "render.h5"
+  _synthetic_h5(h5, n_mesh=4)
+  fb.fit_shard(_oom_cfg(h5, tmp_path / "ref", 4, smooth, fastpen))
+  inj = _FakeOOM(monkeypatch, combined_max=1, finetune_max=1)
+  with caplog.at_level(logging.INFO, logger="fit_batched"):
+    fb.fit_shard(_oom_cfg(h5, tmp_path / "oom", 4, smooth, fastpen))
+  msgs = [r.getMessage() for r in caplog.records]
+  for m in ("OOM in combined fit of meshes [0, 1, 2, 3]; retrying as [0, 1],[2, 3]",
+            "OOM in combined fit of meshes [0, 1]; retrying as [0],[1]",
+            "OOM in combined fit of meshes [2, 3]; retrying as [2],[3]"):
+    assert any(x.startswith(m) for x in msgs), m
+  for M in range(4):
+    first = [re.match(rf"OOM in fine-tune of mesh {M} views \[(\d), (\d), (\d), (\d)\]; retrying as \[(\d), (\d)\],\[(\d), (\d)\]",
+                      x) for x in msgs]
+    first = [m.groups() for m in first if m]
+    assert len(first) == 1 and first[0][:4] == first[0][4:] and sorted(first[0][:4]) == list("0123")   # (views by size)
+    assert sum(x.startswith(f"OOM in fine-tune of mesh {M} views") for x in msgs) == 3
+    assert sum(x.startswith(f"mesh {M} views") and "fine-tuned (B=1" in x for x in msgs) == 4
+  comb = [B for s, B in inj.attempts if s == "combined"]
+  assert comb == [4, 2, 1, 1, 2, 1, 1]
+  assert inj.ooms == 3 + 4 * 3 and len(inj.refs) == inj.ooms
+  import gc
+  gc.collect()
+  assert all(r() is None for r in inj.refs)
+  _assert_same_fit(tmp_path / "ref", tmp_path / "oom", range(4), smooth)
+
+
+def _group_starts(tmp_path, monkeypatch, fastpen, device="cpu"):
+  """fit_shard over 8 meshes in 4 groups of 2 (smoothness on); at the start of every group (run_group): the live
+  SmoothPenalty / CombinedTables / FinetuneTables instances, the live tensors (count, storage bytes) and CUDA allocated bytes.
+  -> (that per group, the mesh heads seen)"""
+  import gc
+  import weakref
+  import smooth_fast
+  h5 = tmp_path / "render.h5"
+  _synthetic_h5(h5, n_mesh=8)
+  refs = []
+  for mod, name in ((an, "SmoothPenalty"), (smooth_fast, "CombinedTables"), (smooth_fast, "FinetuneTables")):
+    cls = getattr(mod, name)
+    init = (lambda c: lambda self, *a, **k: (c.__init__(self, *a, **k), refs.append(weakref.ref(self)))[0])(cls)
+    monkeypatch.setattr(mod, name, type(name, (cls,), {"__init__": init}))
+  seen, heads, orig = [], [], fb.run_group
+
+  def run_group(hs, *a, **k):
+    gc.collect()
+    ts = [o for o in gc.get_objects() if torch.is_tensor(o)]
+    seen.append({"alive": sum(r() is not None for r in refs), "tensors": len(ts),
+                 "bytes": sum(t.untyped_storage().nbytes() for t in ts),
+                 "cuda": torch.cuda.memory_allocated() if device == "cuda" else 0})
+    del ts
+    heads.extend(hs)
+    return orig(hs, *a, **k)
+  monkeypatch.setattr(fb, "run_group", run_group)
+  fb.fit_shard(_e2e_cfg(h5, tmp_path / "fit", mesh_indices="all", device=device, smooth={"lam": 0.5, "ramp": 0.3},
+                        batch={"meshes": 2, "finetune": 2, "fast_step": True, "compile": False, "prefetch": False,
+                               "fast_penalty": fastpen}))
+  assert len(seen) == 4 and len(refs) >= 8
+  return seen, heads
+
+
+@pytest.mark.parametrize("fastpen", [False, True])
+def test_no_state_kept_across_groups(toy, tmp_path, monkeypatch, fastpen):
+  """a finished group leaves nothing behind (the Dec 27 builder leak: every mesh's SmoothPenalty -- its per-view slot / pair
+  tables on the GPU -- stayed referenced from the worker's mesh heads until the shard ended, + the anchors on the host): at the
+  start of each group no penalty / fast-penalty table of an earlier group is alive and the heads hold no fit state; the live
+  tensors don't grow from group to group. (What is left, ~15 small tensors: the last fine-tune batch's grids waiting in the
+  writer -- numpy views of CPU tensors on CPU, host copies on a GPU.) Before the fix: alive 0, 2, 4, 6; tensors 1, 61, 107, 153."""
+  seen, heads = _group_starts(tmp_path, monkeypatch, fastpen)
+  assert [s["alive"] for s in seen] == [0, 0, 0, 0], seen
+  assert all(k not in h for h in heads for k in ("smooth", "ft_pens", "anchors", "params", "cams", "views"))
+  assert seen[3]["tensors"] <= seen[1]["tensors"] and seen[3]["bytes"] <= 1.25 * seen[1]["bytes"], seen
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("fastpen", [False, True])
+def test_no_gpu_memory_growth_across_groups(tmp_path, monkeypatch, fastpen):
+  """the same on the GPU with gsplat: CUDA allocated memory at the start of groups 2, 3, 4 is the same (nothing of a finished
+  group stays on the device)"""
+  if not torch.cuda.is_available():
+    pytest.skip("needs CUDA")
+  seen, _ = _group_starts(tmp_path, monkeypatch, fastpen, device="cuda")
+  assert [s["alive"] for s in seen] == [0, 0, 0, 0], seen
+  assert seen[1]["cuda"] == seen[2]["cuda"] == seen[3]["cuda"], seen
+
+
+def test_oom_single_mesh_still_raises(toy, tmp_path, monkeypatch, caplog):
+  """a mesh that OOMs alone is the fatal fit error (as before): it propagates, no mesh of the group gets a combined fit"""
+  import logging
+  import os
+  h5 = tmp_path / "render.h5"
+  _synthetic_h5(h5, n_mesh=2)
+  _FakeOOM(monkeypatch, combined_max=0)
+  with caplog.at_level(logging.INFO, logger="fit_batched"), pytest.raises(torch.OutOfMemoryError):
+    fb.fit_shard(_oom_cfg(h5, tmp_path / "fit", 2))
+  assert any(r.getMessage().startswith("OOM in combined fit of meshes [0, 1]; retrying as [0],[1]") for r in caplog.records)
+  for M in range(2):
+    st = tmp_path / "fit" / "_anchored" / f"mesh{M}"
+    assert not (st / "DONE").exists() and not (st / "combined.npz").exists()
+  assert not os.path.isdir(tmp_path / "fit" / "grids_sparse") or not os.listdir(tmp_path / "fit" / "grids_sparse")
+
+
+def test_oom_retry_kill_mid_retry_resumes(toy, tmp_path, monkeypatch):
+  """killed during the retry (mesh 0's half done, mesh 1's running): the rerun reuses mesh 0's combined.npz, fits only mesh 1's
+  combined, and the result equals an undisturbed fit; likewise a kill in a fine-tune retry."""
+  import os
+  h5 = tmp_path / "render.h5"
+  _synthetic_h5(h5, n_mesh=2)
+  fb.fit_shard(_oom_cfg(h5, tmp_path / "ref", 2))
+  root = tmp_path / "fit"
+  with monkeypatch.context() as mp_:
+    _FakeOOM(mp_, combined_max=1, kill=lambda s, B, ms: s == "combined" and ms == [1])
+    with pytest.raises(RuntimeError, match="killed"):
+      fb.fit_shard(_oom_cfg(h5, root, 2))
+  st0, st1 = root / "_anchored" / "mesh0", root / "_anchored" / "mesh1"
+  assert (st0 / "combined.npz").exists() and (st0 / "combined.done").exists() and not (st1 / "combined.npz").exists()
+  t0 = os.path.getmtime(st0 / "combined.npz")
+  # rerun: OOM again above 1 grid in the fine-tune, killed in the second half of mesh 0's first fine-tune retry
+  n = {"ft": 0}
+
+  def kill_ft(s, B, ms):
+    if s == "finetune":
+      n["ft"] += 1
+    return s == "finetune" and n["ft"] == 4   # mesh 0: 4 views (OOM), 2 (OOM), 1 ok, 1 -> killed
+  with monkeypatch.context() as mp_:
+    inj = _FakeOOM(mp_, finetune_max=1, kill=kill_ft)
+    with pytest.raises(RuntimeError, match="killed"):
+      fb.fit_shard(_oom_cfg(h5, root, 2))
+  assert [B for s, B in inj.attempts if s == "combined"] == [1]   # only mesh 1's combined fit
+  assert os.path.getmtime(st0 / "combined.npz") == t0
+  assert not (st0 / "DONE").exists() and len(list((root / "grids_sparse").glob("mesh0_view*.h5"))) == 1
+  inj = _FakeOOM(monkeypatch)   # no OOMs: the rerun finishes
+  fb.fit_shard(_oom_cfg(h5, root, 2))
+  assert [B for s, B in inj.attempts if s == "combined"] == []
+  _assert_same_fit(tmp_path / "ref", root, range(2), 0.0)
