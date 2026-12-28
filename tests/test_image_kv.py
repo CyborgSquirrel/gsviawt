@@ -419,8 +419,9 @@ def test_full_size_cuda_forward_backward(dim, mid_dim):
   every block trained; bf16 vs fp32 of the same weights."""
   torch.manual_seed(0)
   head = hybrid_b(dim, mid_dim, checkpoint_activations=True).cuda()
-  with torch.no_grad():
+  with torch.no_grad():   # (a fresh readout / unmerge is zero: no gradient into the blocks / the middle)
     head.out_w.normal_(0, 0.02)
+    head.unmerge_w.normal_(0, 0.02)
   g = torch.Generator().manual_seed(0)
   b = 2
   feats = torch.randn(b, 6, 1296, 1024, generator=g).cuda()
