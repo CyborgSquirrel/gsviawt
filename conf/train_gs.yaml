@@ -403,6 +403,12 @@ diffusion:
   # in_proj_image_dim and the noisy values to dim - in_proj_image_dim, separately, then concatenated)
   in_proj: shared
   in_proj_image_dim: null
+  # how the image features condition the head: concat (the features projected into every grid token's input, in_proj /
+  # split_branches.image_dim) | kv (the grid token is the noisy values only, projected to the full width; the features are P image
+  # tokens per sample -- one per 14x14 image patch, background included, the backbone's distinct mix sets concatenated -- that every
+  # attention block appends as extra keys / values (its own K / V projection, QK-norm on the keys, 2D RoPE at the patch's
+  # (row, col)); never queries, never updated). kv: attention=global (trunk) / every branch block joint, no geo_desc, no corrector
+  image_cond: concat
   # the trunk's attention pattern: frame_ray_global (block i attends within its layer / along its ray / globally, i % 3) | global
   # (every block globally). The conditioning is per block position either way (FiLM + per-layer AdaLN at the frame positions). No
   # parameters change: checkpoints load either way

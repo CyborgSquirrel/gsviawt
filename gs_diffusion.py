@@ -1132,19 +1132,75 @@ class PackIndex:
     return out.reshape(self.B, self.L, self.P, *rows.shape[1:])
 
 
-def segment_attention(q, k, v, cu, max_len, scale=None):
+def segment_attention(q, k, v, cu, max_len, scale=None, cu_k=None, max_k=None):
   """q, k, v (T, H, hd) -> (T, H, hd): softmax attention within the segments cu (int32 cumulative lengths). Under CUDA autocast
   (bf16 / fp16) torch's varlen flash kernel, at the autocast dtype (as SDPA's dense path under autocast); otherwise (fp32, CPU)
   SDPA per segment. scale: the softmax scale (None: the kernels' default, hd ** -0.5; diffusion.geo_desc passes the unaugmented
-  head dim's)."""
+  head dim's). cu_k / max_k (diffusion.image_cond kv): the keys' / values' own segments (k, v (T_k, H, hd)), segment i's queries
+  q[cu[i]:cu[i+1]] over the keys k[cu_k[i]:cu_k[i+1]]; None: the queries' (self-attention, the call as before)."""
   kw = {} if scale is None else {"scale": scale}
+  cu_k, max_k = (cu, max_len) if cu_k is None else (cu_k, max_k)
   if q.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") in (torch.bfloat16, torch.float16):
     from torch.nn.attention.varlen import varlen_attn
     dt = torch.get_autocast_dtype("cuda")
-    return varlen_attn(q.to(dt).contiguous(), k.to(dt).contiguous(), v.to(dt).contiguous(), cu, cu, max_len, max_len, **kw)
-  bounds = cu.tolist()
-  return torch.cat([F.scaled_dot_product_attention(q[a:e].transpose(0, 1), k[a:e].transpose(0, 1), v[a:e].transpose(0, 1), **kw)
-                    .transpose(0, 1) for a, e in zip(bounds[:-1], bounds[1:])])
+    return varlen_attn(q.to(dt).contiguous(), k.to(dt).contiguous(), v.to(dt).contiguous(), cu, cu_k, max_len, max_k, **kw)
+  bq, bk = cu.tolist(), cu_k.tolist()
+  return torch.cat([F.scaled_dot_product_attention(q[a:e].transpose(0, 1), k[c:f].transpose(0, 1), v[c:f].transpose(0, 1), **kw)
+                    .transpose(0, 1) for a, e, c, f in zip(bq[:-1], bq[1:], bk[:-1], bk[1:])])
+
+
+IMAGE_CONDS = ("concat", "kv")
+
+
+def image_layers(backbone, num_layers):
+  """diffusion.image_cond kv: the layers whose features are distinct image information -- the backbone's mix sets
+  (gs_backbone.MoGeMixBackbone.layer_sets: shared (None) -> (0,), the (B, 1, P, F) map expanded; first_rest -> (0, 1);
+  per_layer -> all), each set's first layer; a backbone without layer_sets: every layer (num_layers)."""
+  if not hasattr(backbone, "layer_sets"):
+    return tuple(range(num_layers))
+  sets = backbone.layer_sets
+  if sets is None:
+    return (0,)
+  return tuple(sorted({s: i for i, s in reversed(list(enumerate(sets)))}.values()))
+
+
+class ImageKV:
+  """diffusion.image_cond kv: the layout of one attention's keys / values = every query segment's own rows followed by its
+  sample's image tokens (n_img per sample). cu_q (int32 (S + 1,)): the query segments over n_grid rows; seg_sample (S,): each
+  segment's sample (the image rows of sample b are b n_img .. (b + 1) n_img of the image K / V). index (T_k,): row j of the key
+  sequence = row index[j] of cat([grid K, image K]) (grid rows first, then all B n_img image rows); cu_k / max_k: its segments.
+  Built once per forward (every block of that row space reuses it); no host sync (the sizes are Python ints)."""
+
+  def __init__(self, cu_q, max_q, seg_sample, n_grid, n_img):
+    s = len(cu_q) - 1
+    dev = cu_q.device
+    cu_q = cu_q.long()
+    len_q = cu_q.diff()
+    self.cu_k = (cu_q + n_img * torch.arange(s + 1, device=dev)).to(torch.int32)
+    self.max_k = int(max_q) + int(n_img)
+    total = int(n_grid) + s * int(n_img)
+    seg = torch.repeat_interleave(torch.arange(s, device=dev), len_q + n_img, output_size=total)
+    pos = torch.arange(total, device=dev) - self.cu_k.long()[seg]
+    grid_row = cu_q[seg] + pos
+    img_row = n_grid + seg_sample.long()[seg] * n_img + (pos - len_q[seg])
+    self.index = torch.where(pos < len_q[seg], grid_row, img_row)
+
+  def gather(self, k_grid, k_img):
+    """(n_grid, H, hd), (B n_img, H, hd) -> the key sequence (T_k, H, hd)."""
+    return torch.cat([k_grid, k_img.to(k_grid.dtype)])[self.index]
+
+
+def present_samples(pack):
+  """The samples with >= 1 kept token, in order (the segments of pack.cu_global: PackIndex._cu drops the empty ones)."""
+  return torch.bincount(pack.b, minlength=pack.B).nonzero().squeeze(1)
+
+
+def image_rows(feats, layers):
+  """diffusion.image_cond kv: the (z-scored, scaled / nulled) features (B, L, P, F) -> the image tokens (B P, len(layers) F): one
+  token per image patch, its features of the given (distinct) layers concatenated (the backbone's mix sets: first_rest = layers
+  0 and 1; layers 2.. repeat layer 1's)."""
+  b, _, p, f = feats.shape
+  return feats[:, list(layers)].permute(0, 2, 1, 3).reshape(b * p, len(layers) * f)
 
 
 def geo_augment(q, k, v, qg, kg):
@@ -1250,6 +1306,20 @@ class DiTBlock(AttentionBlock):
         v = v + add[..., 2, :, :].to(v.dtype)
     return q, k, v
 
+  def add_image_kv(self, image_dim):
+    """diffusion.image_cond kv: the block's image K / V projection `img_kv` Linear(image_dim, 2 D) and the image keys' QK-norm
+    `img_k_norm` (LayerNorm(hd), as k_norm)."""
+    d = self.qkv.in_features
+    self.img_kv = nn.Linear(image_dim, 2 * d)
+    self.img_k_norm = nn.LayerNorm(d // self.num_heads)
+
+  def image_kv(self, f, cos_i, sin_i):
+    """f (..., N, image_dim) image tokens -> k, v (..., N, heads, hd): projected, k QK-normed and rotated at the image patch's
+    (row, col) (cos_i (N, hd)). Never a query, never updated."""
+    d = self.qkv.in_features
+    k, v = self.img_kv(f).reshape(*f.shape[:-1], 2, self.num_heads, d // self.num_heads).unbind(-3)
+    return apply_rope(self.img_k_norm(k), cos_i, sin_i), v
+
   def _mask_add(self, mask):
     """The block's (q, k[, v]) terms of the validity embedding mask, or None."""
     return None if mask is None else self.mask_proj(mask)
@@ -1263,13 +1333,17 @@ class DiTBlock(AttentionBlock):
       x = x + self.geo_res(geo).to(x.dtype)
     return x, (geo if hasattr(self, "geo_proj") else None)
 
-  def _attend_normed(self, h, cos, sin, add=None, geo=None):
+  def _attend_normed(self, h, cos, sin, add=None, geo=None, img=None):
     """Like AttentionBlock._attend, with the (modulated) normalization already applied. geo: the tokens' descriptors (n, s, G)
-    (diffusion.geo_desc: this block's geo_proj appends their channels to q / k after RoPE) or None."""
+    (diffusion.geo_desc: this block's geo_proj appends their channels to q / k after RoPE) or None. img (diffusion.image_cond
+    kv): (f (n, P, image_dim), cos_i, sin_i (P, hd)): the image keys / values appended to every sequence's."""
     n, s, d = h.shape
     q, k, v = self._qkv(h, add)
     if cos is not None:
       q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+    if img is not None:
+      ki, vi = self.image_kv(*img)
+      k, v = torch.cat([k, ki.to(k.dtype)], 1), torch.cat([v, vi.to(v.dtype)], 1)
     if geo is not None and self.geo_proj.mode == "add":
       q, k = geo_add(q, k, *self.geo_proj(geo))
       geo = None
@@ -1293,8 +1367,11 @@ class DiTBlock(AttentionBlock):
     out = torch.einsum("nhst,nthd->nshd", att.softmax(-1).to(v.dtype), v)
     return self.proj(out.reshape(n, s, d))
 
-  def _mix(self, h, cos, sin, b, l, p, d, add=None, geo=None):
-    """add: the mask terms (B, L, P, n * D) or None, reshaped as h is for each attention pattern; geo (B, L, P, G) or None, alike."""
+  def _mix(self, h, cos, sin, b, l, p, d, add=None, geo=None, img=None):
+    """add: the mask terms (B, L, P, n * D) or None, reshaped as h is for each attention pattern; geo (B, L, P, G) or None, alike.
+    img (image_cond kv, global blocks only): the image tokens (B, P, image_dim)."""
+    if img is not None and self.mode != "global":
+      raise ValueError(f"DiTBlock: image_cond kv only in global blocks, got mode {self.mode!r}")
     if self.mode == "frame":
       a = None if add is None else add.reshape(b * l, p, -1)
       g = None if geo is None else geo.reshape(b * l, p, -1)
@@ -1305,9 +1382,10 @@ class DiTBlock(AttentionBlock):
       return self._attend_short(h.transpose(1, 2).reshape(b * p, l, d), a, g).reshape(b, p, l, d).transpose(1, 2)
     a = None if add is None else add.reshape(b, l * p, -1)
     g = None if geo is None else geo.reshape(b, l * p, -1)
-    return self._attend_normed(h.reshape(b, l * p, d), cos.repeat(l, 1), sin.repeat(l, 1), a, g).reshape(b, l, p, d)
+    return self._attend_normed(h.reshape(b, l * p, d), cos.repeat(l, 1), sin.repeat(l, 1), a, g,
+                               None if img is None else (img, cos, sin)).reshape(b, l, p, d)
 
-  def forward(self, x, cos, sin, adaln, mask=None, geo=None):
+  def forward(self, x, cos, sin, adaln, mask=None, geo=None, img=None):
     """mask: the validity embedding (B, L, P, dim_m) (diffusion.mask_attn) or None. geo: the tokens' descriptors (B, L, P, G)
     (diffusion.geo_desc) or None."""
     x, geo = self._geo_in(x, geo)
@@ -1315,11 +1393,11 @@ class DiTBlock(AttentionBlock):
     mod = (self.modulation + adaln.float()).unbind(2)                 # six (B, L or 1, D)
     shift_a, scale_a, gate_a, shift_m, scale_m, gate_m = (m[:, :, None, :] for m in mod)
     h = (self.norm1(x).float() * (1 + scale_a) + shift_a).to(x.dtype)
-    x = x + (self.ls1 * self._mix(h, cos, sin, b, l, p, d, self._mask_add(mask), geo) * gate_a).to(x.dtype)
+    x = x + (self.ls1 * self._mix(h, cos, sin, b, l, p, d, self._mask_add(mask), geo, img) * gate_a).to(x.dtype)
     h = (self.norm2(x).float() * (1 + scale_m) + shift_m).to(x.dtype)
     return x + (self.ls2 * self.mlp(h) * gate_m).to(x.dtype)
 
-  def _mix_packed(self, h, pack, cos_r, sin_r, add=None, geo=None):
+  def _mix_packed(self, h, pack, cos_r, sin_r, add=None, geo=None, img=None):
     """_mix on packed rows h (T, D): the frame / global blocks attend within the rows' segments (RoPE at each row's own patch
     position), the ray block over each column's kept layers (the explicit softmax, the dropped layers' keys masked). add: the
     rows' mask terms (T, n * D) or None. geo: the rows' descriptors (T, G) (diffusion.geo_desc) or None."""
@@ -1338,13 +1416,19 @@ class DiTBlock(AttentionBlock):
     else:
       q, k = apply_rope(q, cos_r, sin_r), apply_rope(k, cos_r, sin_r)
       cu, mx = (pack.cu_frame, pack.max_frame) if self.mode == "frame" else (pack.cu_global, pack.max_global)
-      if geo is None:
+      if img is not None:   # image_cond kv (global blocks): (f (B P, F'), cos_i, sin_i (B P, hd), the ImageKV of cu_global)
+        if self.mode != "global" or geo is not None:
+          raise ValueError(f"DiTBlock: image_cond kv only in global blocks without geo_desc, got mode {self.mode!r}")
+        f, cos_i, sin_i, lay = img
+        ki, vi = self.image_kv(f, cos_i, sin_i)
+        out = segment_attention(q, lay.gather(k, ki), lay.gather(v, vi), cu, mx, cu_k=lay.cu_k, max_k=lay.max_k)
+      elif geo is None:
         out = segment_attention(q, k, v, cu, mx)
       else:
         out = geo_segment_attention(q, k, v, qg, kg, cu, mx, self.geo_proj.heads, self.geo_proj.mode)
     return self.proj(out.reshape(t, d))
 
-  def forward_packed(self, x, pack, cos_r, sin_r, adaln, seg, mask=None, geo=None):
+  def forward_packed(self, x, pack, cos_r, sin_r, adaln, seg, mask=None, geo=None, img=None):
     """forward on the packed rows x (T, D) of a PackIndex. adaln (N, 6, D) and seg (T,): row i is modulated by adaln[seg[i]] (the
     frame blocks: N = B * L, one per (sample, layer); ray / global: N = B, the layers' mean). mask: the rows' validity embedding
     (T, dim_m) or None. geo: the rows' descriptors (T, G) or None."""
@@ -1352,7 +1436,7 @@ class DiTBlock(AttentionBlock):
     mod = self.modulation + adaln.float()                                                    # (N, 6, D)
     row = lambda i: mod[:, i][seg]                                                           # (T, D), gathered when used
     h = (self.norm1(x).float() * (1 + row(1)) + row(0)).to(x.dtype)
-    x = x + (self.ls1 * self._mix_packed(h, pack, cos_r, sin_r, self._mask_add(mask), geo) * row(2)).to(x.dtype)
+    x = x + (self.ls1 * self._mix_packed(h, pack, cos_r, sin_r, self._mask_add(mask), geo, img) * row(2)).to(x.dtype)
     h = (self.norm2(x).float() * (1 + row(4)) + row(3)).to(x.dtype)
     return x + (self.ls2 * self.mlp(h) * row(5)).to(x.dtype)
 
@@ -1448,9 +1532,10 @@ class DiTTrunk(nn.Module):
       self._rope[key] = (cos.to(device), sin.to(device))
     return self._rope[key]
 
-  def forward(self, x, adaln, mask=None, geo=None):
+  def forward(self, x, adaln, mask=None, geo=None, img=None):
     """mask: the tokens' validity embedding (B, L, P, dim_m) (diffusion.mask_attn) or None (the trunk exactly as before). geo: the
-    tokens' descriptors (B, L, P, G) (diffusion.geo_desc) or None."""
+    tokens' descriptors (B, L, P, G) (diffusion.geo_desc) or None. img: the image tokens (B, P, F') (diffusion.image_cond kv)."""
+    ik = {} if img is None else {"img": img}
     _, num_layers, num_patches, _ = x.shape
     grid = int(round(num_patches ** 0.5))
     cos, sin = self._rope_tables(grid, x.device)
@@ -1462,18 +1547,23 @@ class DiTTrunk(nn.Module):
       a = adaln if cond == "frame" else adaln_mean
       extra = self._extra(mask, geo, block)   # (no mask, no geo: the calls as before)
       if self.checkpoint_activations and torch.is_grad_enabled():
-        x = torch.utils.checkpoint.checkpoint(block, x, cos, sin, a, *extra, use_reentrant=False)
+        x = torch.utils.checkpoint.checkpoint(block, x, cos, sin, a, *extra, use_reentrant=False, **ik)
       else:
-        x = block(x, cos, sin, a, *extra)
+        x = block(x, cos, sin, a, *extra, **ik)
     return x
 
-  def forward_packed(self, x, adaln, pack, mask=None, geo=None):
+  def forward_packed(self, x, adaln, pack, mask=None, geo=None, img=None):
     """forward on the kept tokens of `pack` only: x (T, D) packed rows, adaln (B, L, 6, D) -> (T, D). What forward computes for
     them when the dropped tokens are left out of every block (as keys too): the same weights, FiLM, RoPE and AdaLN per token.
-    mask: the rows' validity embedding (T, dim_m) or None. geo: the rows' descriptors (T, G) or None."""
+    mask: the rows' validity embedding (T, dim_m) or None. geo: the rows' descriptors (T, G) or None. img: the image tokens
+    (B, P, F') (diffusion.image_cond kv) or None."""
     b, num_layers = adaln.shape[:2]
     cos, sin = self._rope_tables(int(round(pack.P ** 0.5)), x.device)
     cos_r, sin_r = cos[pack.p], sin[pack.p]                           # RoPE at each row's own patch position
+    ik = {}
+    if img is not None:   # (B P, F') rows at their patch's RoPE; the keys' layout over cu_global, once
+      ik = {"img": (img.reshape(-1, img.shape[-1]), cos.repeat(b, 1), sin.repeat(b, 1),
+                    ImageKV(pack.cu_global, pack.max_global, present_samples(pack), pack.T, pack.P))}
     films = self._films(num_layers, x.device, lambda v: v[pack.l])   # per block (T, D) each, or None
     adaln_frame = adaln.reshape(b * num_layers, *adaln.shape[2:])
     adaln_mean = adaln.mean(1)                                        # (B, 6, D)
@@ -1486,9 +1576,10 @@ class DiTTrunk(nn.Module):
         a, seg = adaln_mean, pack.b
       extra = self._extra(mask, geo, block)
       if self.checkpoint_activations and torch.is_grad_enabled():
-        x = torch.utils.checkpoint.checkpoint(block.forward_packed, x, pack, cos_r, sin_r, a, seg, *extra, use_reentrant=False)
+        x = torch.utils.checkpoint.checkpoint(block.forward_packed, x, pack, cos_r, sin_r, a, seg, *extra, use_reentrant=False,
+                                              **ik)
       else:
-        x = block.forward_packed(x, pack, cos_r, sin_r, a, seg, *extra)
+        x = block.forward_packed(x, pack, cos_r, sin_r, a, seg, *extra, **ik)
     return x
 
 
@@ -1519,8 +1610,13 @@ class DiffusionHead(nn.Module):
   def __init__(self, feature_dim, num_layers, channels=CHANNELS, patch_size=14, dim=None, num_blocks=3, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
                readout="linear", in_proj="shared", in_proj_image_dim=None, attention="frame_ray_global", film="frame",
-               colour_separate=False, mask_attn=None, geo_desc=None):
-    """cond_null (diffusion.cond_dropout.null): what a dropped sample's image tokens become -- zeros (the z-scored features' mean;
+               colour_separate=False, mask_attn=None, geo_desc=None, image_cond="concat", image_layers=None):
+    """image_cond (diffusion.image_cond): concat (the default: the features in every token, as below) | kv (the token is the noisy
+    values only, `in_proj_noise` Linear(C patch^2, dim) to the full width -- in_proj / in_proj_image_dim not read; the features
+    of the layers image_layers (None: all) concatenated per image patch are P image tokens per sample, appended to every block's
+    attention as keys / values only via the block's own img_kv (DiTBlock.add_image_kv; built last, on a forked CPU RNG); needs
+    attention=global, a projected width, readout linear, no geo_desc).
+    cond_null (diffusion.cond_dropout.null): what a dropped sample's image tokens become -- zeros (the z-scored features' mean;
     no parameter) | learned (a learned (feature_dim,) vector, zero-initialized: the parameter `null_cond` exists only then).
     readout (diffusion.readout): linear (the zero-initialized output projection `out`) | slice (no output layer: x0_hat IS the
     trunk's final residual stream at the token's noisy-value channels -- the stream starts as the token itself, so a fresh model
@@ -1554,8 +1650,18 @@ class DiffusionHead(nn.Module):
     if in_proj not in IN_PROJS:
       raise ValueError(f"in_proj must be one of {IN_PROJS}, got {in_proj!r}")
     self.projected = self.dim < in_dim   # below the lossless width: the token is projected to dim
+    if image_cond not in IMAGE_CONDS:
+      raise ValueError(f"image_cond must be one of {IMAGE_CONDS}, got {image_cond!r}")
+    self.image_cond = image_cond
+    if image_cond == "kv":
+      if not self.projected or attention != "global" or readout != "linear" or geo_desc_mod.normalize_geo_desc(geo_desc)["enabled"]:
+        raise ValueError(f"image_cond kv: needs a projected width (diffusion.dim below {in_dim}), attention=global, readout=linear "
+                         f"and no geo_desc; got dim={self.dim}, attention={attention!r}, readout={readout!r}")
+      in_proj = "kv"
     self.in_proj = nn.Linear(in_dim, self.dim) if self.projected and in_proj == "shared" else None
-    if self.projected and in_proj == "split":
+    if image_cond == "kv":
+      self.in_proj_noise = nn.Linear(self.noise_dim, self.dim)
+    elif self.projected and in_proj == "split":
       if in_proj_image_dim is None or not 0 < int(in_proj_image_dim) < self.dim:
         raise ValueError(f"in_proj=split needs 0 < in_proj_image_dim < dim={self.dim}, got {in_proj_image_dim!r}")
       self.in_proj_image = nn.Linear(feature_dim, int(in_proj_image_dim))
@@ -1595,6 +1701,11 @@ class DiffusionHead(nn.Module):
         qk, res = geo_desc_mod.injects(gd)
         self.trunk.add_geo_desc(geo_desc_mod.kind_dim(gd["kind"]), gd["dim"], gd["heads"], gd.get("mode", "concat"),
                                 gd.get("blocks", "all"), qk, res)
+    if image_cond == "kv":
+      self.image_layers = tuple(range(num_layers)) if image_layers is None else tuple(int(i) for i in image_layers)
+      with torch.random.fork_rng(devices=[]):
+        for block in self.trunk.blocks:
+          block.add_image_kv(len(self.image_layers) * feature_dim)
 
   def _read(self, h):
     """The trunk's output (..., dim) -> the x0 prediction (..., noise_dim)."""
@@ -1644,13 +1755,18 @@ class DiffusionHead(nn.Module):
                        py=self.patch_size, px=self.patch_size)
     if geo is not None:   # (kind pointnet: the learned descriptor of the kept tokens, unless already embedded; packed: their rows)
       geo = geo_desc_mod.head_rows(self, geo, pack).to(device=x_net.device, dtype=torch.float32)
+    img = None
+    if self.image_cond == "kv":   # the image tokens (B, P, F'): every patch, not packed
+      img = image_rows(feats if uncond is not None else feats * self.img_token_scale, self.image_layers).reshape(b, p, -1)
     if pack is not None:   # the feature z-scoring above stays over all tokens; everything after it is per token
       feats, patches = pack.gather(feats), pack.gather(patches)
       mask = None if mask is None else pack.gather(mask)
     if mask is not None:
       mask = self.mask_embed(mask)                                     # (B, L, P | T, mask_attn.dim)
     feats = feats if uncond is not None else feats * self.img_token_scale
-    if hasattr(self, "in_proj_image"):   # in_proj split: each part projected on its own
+    if img is not None:   # image_cond kv: the noisy values only
+      tokens = self.in_proj_noise(patches.to(feats.dtype))
+    elif hasattr(self, "in_proj_image"):   # in_proj split: each part projected on its own
       tokens = torch.cat([self.in_proj_image(feats), self.in_proj_noise(patches.to(feats.dtype))], dim=-1)
     else:
       tokens = torch.cat([feats, patches.to(feats.dtype)], dim=-1)
@@ -1659,10 +1775,11 @@ class DiffusionHead(nn.Module):
     elif self.pad:
       tokens = F.pad(tokens, (0, self.pad))
     extra = DiTTrunk._extra(mask, geo)   # (no mask, no geo: the trunk's calls as before)
+    ik = {} if img is None else {"img": img}
     if pack is None:
-      out = self._read(self.trunk(tokens, self.adaln(t), *extra))
+      out = self._read(self.trunk(tokens, self.adaln(t), *extra, **ik))
     else:
-      out = pack.scatter(self._read(self.trunk.forward_packed(tokens, self.adaln(t), pack, *extra)))
+      out = pack.scatter(self._read(self.trunk.forward_packed(tokens, self.adaln(t), pack, *extra, **ik)))
     grid = int(round(p ** 0.5))
     return rearrange(out, "b l (h w) (c py px) -> b l c (h py) (w px)", h=grid, w=grid, py=self.patch_size, px=self.patch_size)
 
@@ -1843,6 +1960,24 @@ class SplitBlock(nn.Module):
     self.geo_res_w = nn.Parameter(torch.zeros(self.k, geo_dim, d))
     self.geo_res_b = nn.Parameter(torch.zeros(self.k, d))
 
+  def add_image_kv(self, image_dim):
+    """diffusion.image_cond kv: the block's image K / V projection, ONE for all its K branches (the image tokens are shared by
+    the joint attention): img_kv_w (image_dim, 2 D), img_kv_b (2 D) (nn.Linear's default init), and the image keys' QK-norm
+    (a LayerNorm over the head dim like the grid keys', its own affine img_k_norm_w / _b: the grid k_norm is per branch)."""
+    d = self.norm1_w.shape[1]
+    hd = d // self.num_heads
+    w, b = _linear_init(1, image_dim, 2 * d)
+    self.img_kv_w, self.img_kv_b = nn.Parameter(w[0].detach()), nn.Parameter(b[0].detach())
+    self.img_k_norm_w, self.img_k_norm_b = nn.Parameter(torch.ones(hd)), nn.Parameter(torch.zeros(hd))
+
+  def image_kv(self, f, cos_i, sin_i):
+    """f (B P, image_dim) image tokens -> k, v (B P, heads, hd): the projection, the QK-norm and RoPE at the image patch's
+    (row, col) (cos_i (B P, hd)) on k; v as projected. Never a query, never updated: the same for every block call."""
+    d = self.norm1_w.shape[1]
+    k, v = F.linear(f, self.img_kv_w.t(), self.img_kv_b).reshape(f.shape[0], 2, self.num_heads, d // self.num_heads).unbind(1)
+    k = F.layer_norm(k, (k.shape[-1],)) * self.img_k_norm_w + self.img_k_norm_b
+    return apply_rope(k, cos_i, sin_i), v
+
   @property
   def has_geo(self):
     """The block reads the descriptors (q / k channels and / or the residual map)."""
@@ -1866,8 +2001,11 @@ class SplitBlock(nn.Module):
     q, k = _ln(q, self.q_norm_w, self.q_norm_b), _ln(k, self.k_norm_w, self.k_norm_b)
     return apply_rope(q, cos_r, sin_r), apply_rope(k, cos_r, sin_r), v
 
-  def forward(self, x, cos_r, sin_r, adaln, seg, cu, max_len, geo=None):
-    """geo (diffusion.geo_desc): the rows' descriptors (T, G), appended to q / k after RoPE (geo_qk, geo_augment), or None.
+  def forward(self, x, cos_r, sin_r, adaln, seg, cu, max_len, geo=None, img=None):
+    """img (diffusion.image_cond kv; attn joint only): (f (B P, image_dim) the image tokens, cos_i / sin_i (B P, hd) their RoPE,
+    an ImageKV of this block's row space): the image K / V (image_kv) appended to every segment's keys / values (one softmax over
+    the segment's grid keys and its sample's image keys); None: the attention as before.
+    geo (diffusion.geo_desc): the rows' descriptors (T, G), appended to q / k after RoPE (geo_qk, geo_augment), or None.
     x (K, T, D) packed rows (PackIndex order); adaln (K, N, 6, D), seg (T,): row i of branch j is modulated by adaln[j, seg[i]];
     cu / max_len: the samples' segments of the JOINT row order (K * PackIndex.cu_global): row i of branch j is joint row K i + j,
     so a sample's K * T_b rows are contiguous. attn branch: cu / max_len are the (branch, sample) segments of the BRANCH-MAJOR
@@ -1889,7 +2027,16 @@ class SplitBlock(nn.Module):
         q, k = geo_channels(q, k, qg, kg, self.geo_mode)
     attend = lambda q, k, v, qg, kg: (segment_attention(q, k, v, cu, max_len) if qg is None else
                                       geo_segment_attention(q, k, v, qg, kg, cu, max_len, self.geo_heads, self.geo_mode))
-    if self.attn == "joint":
+    if img is not None:
+      if self.attn != "joint" or qg is not None:
+        raise ValueError(f"SplitBlock: image_cond kv needs attn joint and no geo_desc channels, got attn={self.attn!r}")
+      f, cos_i, sin_i, lay = img
+      ki, vi = self.image_kv(f, cos_i, sin_i)
+      joint = lambda z: z.transpose(0, 1).reshape(t * kk, *z.shape[2:])
+      out = segment_attention(joint(q), lay.gather(joint(k), ki), lay.gather(joint(v), vi), cu, max_len, cu_k=lay.cu_k,
+                              max_k=lay.max_k)
+      out = out.reshape(t, kk, d).transpose(0, 1)
+    elif self.attn == "joint":
       joint = lambda z: None if z is None else z.transpose(0, 1).reshape(t * kk, *z.shape[2:])   # (K, T, ...) -> (T K, ...)
       out = attend(joint(q), joint(k), joint(v), joint(qg), joint(kg))                       # (T K, heads, hd)
       out = out.reshape(t, kk, d).transpose(0, 1)                                            # back to (K, T, D)
@@ -1934,8 +2081,15 @@ class SplitBranchHead(nn.Module):
   def __init__(self, feature_dim, num_layers, patch_size=14, dim=1024, num_blocks=9, image_dim=256, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
                mid="none", in_blocks=4, mid_blocks=12, mid_dim=None, out_blocks=2, attn_pattern=None, opacity_in=None,
-               geo_desc=None):
-    """geo_desc (diffusion.geo_desc; None / disabled: off, no parameter): every branch block and middle block gets the geometry
+               geo_desc=None, image_cond="concat", image_layers=None):
+    """image_cond (diffusion.image_cond): concat (the default: the image features projected into every grid token's input, as
+    described above) | kv (the grid tokens' input is the noisy values only, Linear(4 patch^2, dim) + branch_embed, no in_image_*;
+    the image features are a set of P image tokens per sample -- one per image patch, background included, the features of the
+    layers image_layers (None: all num_layers) concatenated -- appended to EVERY attention (branch blocks and middle blocks) as
+    extra keys / values only, through each block's own image K / V projection (SplitBlock.add_image_kv; QK-norm, 2D RoPE at the
+    image patch's (row, col)): one softmax over the segment's grid keys and its sample's image keys. Image tokens are never
+    queries, have no MLP and are never updated. Every branch block joint (attn_pattern), no geo_desc.
+    geo_desc (diffusion.geo_desc; None / disabled: off, no parameter): every branch block and middle block gets the geometry
     channels (SplitBlock.add_geo_desc; every branch token of a patch, and its merged / shared middle token, shares the patch's
     descriptor), built last on a forked CPU RNG; forward then needs `geo`."""
     super().__init__()
@@ -1966,8 +2120,14 @@ class SplitBranchHead(nn.Module):
     self._rest_at = tuple(self.split_index.index(c) for c in range(1, CHANNELS))               # channels 1..13's places
     if self.opacity_in != SPLIT_OPACITY_BRANCHES:   # (the default's state_dict unchanged)
       self.register_buffer("opacity_in_mask", self._opacity_mask(self.opacity_in))
-    self.in_image_w, self.in_image_b = _linear_init(k, feature_dim, image_dim)
-    self.in_noise_w, self.in_noise_b = _linear_init(k, self.noise_dim, self.dim - image_dim)
+    if image_cond not in IMAGE_CONDS:
+      raise ValueError(f"image_cond must be one of {IMAGE_CONDS}, got {image_cond!r}")
+    self.image_cond = image_cond
+    if image_cond == "kv":   # the grid token: the noisy values only, to the full width
+      self.in_noise_w, self.in_noise_b = _linear_init(k, self.noise_dim, self.dim)
+    else:
+      self.in_image_w, self.in_image_b = _linear_init(k, feature_dim, image_dim)
+      self.in_noise_w, self.in_noise_b = _linear_init(k, self.noise_dim, self.dim - image_dim)
     self.branch_embed = nn.Parameter(0.02 * torch.randn(k, self.dim))
     self.time_embed = nn.Sequential(nn.Linear(t_embed_channels, self.dim), nn.SiLU(), nn.Linear(self.dim, self.dim))
     self.time_proj_w, self.time_proj_b = _linear_init(k, self.dim, 6 * self.dim)
@@ -2020,6 +2180,13 @@ class SplitBranchHead(nn.Module):
                                gd.get("mode", "concat"))
           if o and res:
             block.add_geo_res(geo_desc_mod.kind_dim(gd["kind"]))
+    if image_cond == "kv":   # (last: the blocks' own parameters and their init as without)
+      if self.geo_desc or set(self.attn_pattern) != {"joint"}:
+        raise ValueError(f"image_cond kv: needs every branch block joint and no geo_desc, got attn_pattern={self.attn_pattern}, "
+                         f"geo_desc={self.geo_desc}")
+      self.image_layers = tuple(range(num_layers)) if image_layers is None else tuple(int(i) for i in image_layers)
+      for block in list(self.blocks) + list(getattr(self, "mid_blocks", [])):
+        block.add_image_kv(len(self.image_layers) * feature_dim)
 
   def _rope_tables(self, grid, device):
     key = (grid, device)
@@ -2060,12 +2227,13 @@ class SplitBranchHead(nn.Module):
       return torch.utils.checkpoint.checkpoint(block, *args, use_reentrant=False)
     return block(*args)
 
-  def _middle(self, x, pack, cos_r, sin_r, ad_mid, geo=None):
+  def _middle(self, x, pack, cos_r, sin_r, ad_mid, geo=None, img=None):
     """The middle (mid shared | merged) on the branch rows x (K, T, D) -> (K, T, D).
     shared: every branch's rows through the same K = 1 blocks, as ONE sequence in the joint row order (row i of branch j is row
             K i + j: the attention segments are the branch blocks' K * cu_global), RoPE at each row's patch; no FiLM
     merged: per kept token, its K branch tokens concatenated -> Linear(K D, mid_dim) -> the mid_dim blocks over the T merged rows
-            (cu_global) -> per branch a zero-initialized Linear(mid_dim, D) ADDED to its branch token; no FiLM"""
+            (cu_global) -> per branch a zero-initialized Linear(mid_dim, D) ADDED to its branch token; no FiLM
+    img (image_cond kv): (f, cos_i, sin_i, the joint rows' ImageKV, the merged rows' ImageKV) or None."""
     kk, t, d = x.shape
     b, l = pack.B, pack.L
     a_frame, a_mean = ad_mid.reshape(1, b * l, 6, self.mid_dim), ad_mid.mean(2)
@@ -2075,13 +2243,16 @@ class SplitBranchHead(nn.Module):
       seg_f, seg_b = pack.frame.repeat_interleave(kk), pack.b.repeat_interleave(kk)
       cu, mx = pack.cu_global * kk, pack.max_global * kk
       gj = None if geo is None else geo.repeat_interleave(kk, 0)                             # the joint row order's
+      im = None if img is None else img[:3] + (img[3],)
     else:
       h = self.merge(x.transpose(0, 1).reshape(t, kk * d))[None]                            # (1, T, mid_dim)
       cj, sj, seg_f, seg_b, cu, mx = cos_r, sin_r, pack.frame, pack.b, pack.cu_global, pack.max_global
       gj = geo
+      im = None if img is None else img[:3] + (img[4],)
     for block, cond in zip(self.mid_blocks, self.mid_cond):
       a, seg = (a_frame, seg_f) if cond == "frame" else (a_mean, seg_b)
       extra = () if gj is None or not block.has_geo else (gj,)   # (geo_desc.blocks: only the blocks that read it)
+      extra = extra if im is None else (None, im)
       h = self._run(block, h, cj, sj, a, seg, cu, mx, *extra, checkpoint=self.checkpoint_mid)
     if self.mid == "shared":
       return h.reshape(t, kk, d).transpose(0, 1)
@@ -2117,12 +2288,22 @@ class SplitBranchHead(nn.Module):
     rows_f, rows_x = pack.gather(feats), pack.gather(patches).transpose(0, 1)                # (T, F), (K, T, 4 patch^2)
     rows_g = None if geo is None else geo_desc_mod.head_rows(self, geo, pack).to(device=feats.device, dtype=torch.float32)   # (T, G)
     gx = () if rows_g is None else (rows_g,)
-    img = _bmm(rows_f[None].expand(self.k, -1, -1), self.in_image_w, self.in_image_b)
-    noise = _bmm(rows_x.to(rows_f.dtype), self.in_noise_w, self.in_noise_b)
-    x = torch.cat([img, noise], dim=-1) + self.branch_embed[:, None].to(img.dtype)          # (K, T, D)
+    if self.image_cond == "kv":   # no image at the input
+      noise = _bmm(rows_x.to(rows_f.dtype), self.in_noise_w, self.in_noise_b)
+      x = noise + self.branch_embed[:, None].to(noise.dtype)                                 # (K, T, D)
+    else:
+      img = _bmm(rows_f[None].expand(self.k, -1, -1), self.in_image_w, self.in_image_b)
+      noise = _bmm(rows_x.to(rows_f.dtype), self.in_noise_w, self.in_noise_b)
+      x = torch.cat([img, noise], dim=-1) + self.branch_embed[:, None].to(img.dtype)        # (K, T, D)
 
     cos, sin = self._rope_tables(int(round(p ** 0.5)), x.device)
     cos_r, sin_r = cos[pack.p], sin[pack.p]
+    kv = None
+    if self.image_cond == "kv":   # the image tokens (B P, F') at RoPE (row, col) of their patch; the key layouts, once
+      present = present_samples(pack)
+      kv = (image_rows(feats, self.image_layers), cos.repeat(b, 1), sin.repeat(b, 1),
+            ImageKV(pack.cu_global * self.k, pack.max_global * self.k, present, self.k * pack.T, p),
+            ImageKV(pack.cu_global, pack.max_global, present, pack.T, p) if self.mid == "merged" else None)
     gamma, beta = self.films()
     gamma, beta = gamma[:, pack.l], beta[:, pack.l]                                          # (K, T, D)
     if self.mid == "none":
@@ -2138,15 +2319,16 @@ class SplitBranchHead(nn.Module):
       segs = {"joint": (cu, mx), "patch": (cu, mx)}
     for i, (block, cond) in enumerate(zip(self.blocks, self.cond)):
       if i == self.n_in and self.mid != "none":
-        x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g)
+        x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g, kv)
       if cond == "frame":
         x = x * (1 + gamma) + beta
         a, seg = ad_frame, pack.frame
       else:
         a, seg = ad_mean, pack.b
-      x = self._run(block, x, cos_r, sin_r, a, seg, *segs[block.attn], *(gx if block.has_geo else ()))
+      extra = (None, kv[:3] + (kv[3],)) if kv is not None else (gx if block.has_geo else ())
+      x = self._run(block, x, cos_r, sin_r, a, seg, *segs[block.attn], *extra)
     if self.mid != "none" and self.n_in == len(self.blocks):   # (out_blocks 0: the middle last)
-      x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g)
+      x = self._middle(x, pack, cos_r, sin_r, ad_mid, rows_g, kv)
     y = _bmm(x, self.out_w, self.out_b)                                                      # (K, T, 4 patch^2)
     grid = int(round(p ** 0.5))
     y = pack.scatter(y.transpose(0, 1))                                                      # (B, L, P, K, 4 patch^2)
@@ -2303,6 +2485,16 @@ class GSDiffusionModel(nn.Module):
     if self.geo_desc and normalize_corrector(d.get("corrector"))["enabled"]:
       raise SystemExit("diffusion.geo_desc with diffusion.corrector: not implemented (refused)")
     self.backbone = hydra.utils.instantiate(cfg.model.backbone)
+    # diffusion.image_cond (configs without the key: concat, the model bit for bit as before)
+    self.image_cond = str(d.get("image_cond", "concat"))
+    if self.image_cond not in IMAGE_CONDS:
+      raise SystemExit(f"diffusion.image_cond must be one of {IMAGE_CONDS}, got {self.image_cond!r}")
+    ikv = {}
+    if self.image_cond == "kv":
+      bad = [k for k, v in (("geo_desc", self.geo_desc), ("corrector", normalize_corrector(d.get("corrector"))["enabled"])) if v]
+      if bad:
+        raise SystemExit(f"diffusion.image_cond kv with {bad}: not implemented (refused)")
+      ikv = {"image_cond": "kv", "image_layers": image_layers(self.backbone, self.num_layers)}
     split = normalize_split_branches(d.get("split_branches"))   # (configs without the key: off, the single trunk)
     self.split_branches = split["enabled"]
     # the split heads' (denoiser's and corrector's) branch outputs: their x0 channels (SPLIT_INDEX by default; opacity_in of one
@@ -2330,7 +2522,7 @@ class GSDiffusionModel(nn.Module):
         image_dim=split["image_dim"], img_token_scale=float(d.img_token_scale),
         checkpoint_activations=bool(d.get("checkpoint_activations", False)),
         layer_scale_init=float(cfg.model.transformer.layer_scale_init), cond_null=cond_dropout["null"],
-        attn_pattern=split["attn_pattern"], opacity_in=split["opacity_in"], geo_desc=self.geo_desc_cfg,
+        attn_pattern=split["attn_pattern"], opacity_in=split["opacity_in"], geo_desc=self.geo_desc_cfg, **ikv,
         **({} if split["mid"] == "none" else {k: split[k] for k in ("mid", "in_blocks", "mid_blocks", "mid_dim", "out_blocks")}))
     else:
       self.head = DiffusionHead(
@@ -2341,7 +2533,7 @@ class GSDiffusionModel(nn.Module):
         in_proj=str(d.get("in_proj", "shared")), in_proj_image_dim=d.get("in_proj_image_dim"),   # (without the keys: one shared projection)
         attention=str(d.get("attention", "frame_ray_global")),   # (configs without the key: the frame/ray/global pattern)
         film=str(d.get("film", "frame")),   # (configs without the key: the FiLM at the frame positions only)
-        colour_separate=self.colour_separate, mask_attn=mask_attn, geo_desc=self.geo_desc_cfg)
+        colour_separate=self.colour_separate, mask_attn=mask_attn, geo_desc=self.geo_desc_cfg, **ikv)
     self.corrector_cfg = normalize_corrector(d.get("corrector"))   # (configs without the key: off, no parameter, bit for bit)
     if self.corrector_cfg["enabled"]:
       bad = [k for k, v in (("colour_noise separate", self.colour_separate),
