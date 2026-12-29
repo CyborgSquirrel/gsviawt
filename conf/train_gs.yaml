@@ -12,7 +12,7 @@ defaults:
   # LR scheduler: step_cosine (warmup + cosine over total_steps), time_wsd (warmup-stable-decay over
   # max_seconds of training time; also stops the run -- see conf/sched/time_wsd.yaml), or sched=null for none
   - sched: step_cosine
-  # training-loop speed-ups (conf/speedups/all.yaml, the default: all seven on); speedups=none: each switch off = the code before them
+  # training-loop speed-ups (conf/speedups/all.yaml, the default: all eight on); speedups=none: each switch off = the code before them
   - speedups: all
   - _self_
 

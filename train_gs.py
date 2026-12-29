@@ -70,6 +70,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # noqa: E402
 from gs_dataset import (OPENGL_TO_OPENCV, WTFeatureDataset, _EmptyDataset,  # noqa: E402
                         render_catalog, rotate_quats_wxyz, sample_matching_sources)
 from gs_decoder import PatchGaussianHead  # noqa: E402
+import fast_gather as fast_gather_mod  # noqa: E402
 import gs_diffusion  # noqa: E402
 import gs_fill  # noqa: E402
 import gs_pointdrop  # noqa: E402
@@ -269,7 +270,7 @@ def prune_dead(cfg, batch, gauss):
   return {**gauss, "opacity": gauss["opacity"] * live}
 
 
-SPEEDUP_DEFAULTS = gs_diffusion.SPEEDUP_DEFAULTS   # = conf/speedups/all.yaml: a config without the group gets all seven on
+SPEEDUP_DEFAULTS = gs_diffusion.SPEEDUP_DEFAULTS   # = conf/speedups/all.yaml: a config without the group gets all eight on
 speedup = gs_diffusion.speedup                     # cfg.speedups.<name>, SPEEDUP_DEFAULTS without the key
 
 
@@ -549,14 +550,15 @@ class PhotomX0(typing.NamedTuple):
   dead: typing.Optional[torch.Tensor] = None   # diffusion.dead_slots unoccupied's (B, L, H, W) mask: prune_dead, in the batched render
 
 
-def render_x0_batched(model, batch, x0_hat, rvi, device, dead=None):
+def render_x0_batched(model, batch, x0_hat, rvi, device, dead=None, fast_gather=True):
   """speedups.batched_photom: the views rvi of every batch item rendered from the x0 prediction x0_hat (B, L, C, H, W, normalized)
   -> rgb (B, len(rvi), 3, H, W) clamped to [0, 1], what model_forward(need_render=True, gauss=model.decode(x0_hat)) returns as "rgb".
   Only the hit slots are gathered (B, Nmax rows, in each item's (l, h, w) order: flatten_gaussians' Gaussians in its order) and
   decoded (decode_x0 is per slot: the same values as the dense decode's), then ONE gsplat call over the batch, packed=False (gsplat
   1.5.3 renders every item after the first wrong with packed=True batched), the padding rows zero (no gradient) at opacity 0, and no
   activation checkpoint around it. dead (B, L, H, W) bool (diffusion.dead_slots unoccupied; None: none): those slots rendered at
-  opacity 0, as prune_dead does to the dense decode."""
+  opacity 0, as prune_dead does to the dense decode. fast_gather (speedups.fast_gather): the slot gather's backward as
+  fast_gather.live_rows (the same gradient bit for bit; the padding rows are zeroed by the torch.where right after it)."""
   hit = batch["source"]["hit"].to(device)
   B, L, H, W = hit.shape
   flat = hit.reshape(B, -1)
@@ -570,7 +572,7 @@ def render_x0_batched(model, batch, x0_hat, rvi, device, dead=None):
   live[nz[:, 0], pos] = True
   bi = torch.arange(B, device=device)[:, None].expand(B, nmax)
   li, yi, xi = slot // (H * W), (slot // W) % H, slot % W
-  rows = torch.where(live[..., None], x0_hat[bi, li, :, yi, xi].float(), 0.0)       # (B, Nmax, C)
+  rows = torch.where(live[..., None], fast_gather_mod.live_rows(x0_hat, bi, li, yi, xi, live, fast_gather).float(), 0.0)   # (B, Nmax, C)
   floor = model.floor_context(batch, device)
   if floor is not None:
     floor = {**floor, "anchor_z": floor["anchor_z"][bi, li, yi, xi][:, None, :, None]}
@@ -1253,7 +1255,8 @@ class GSLightningModule(pl.LightningModule):
     V = batch["views"]["rgb"].shape[1]
     rvi = ([0] if "source" in cfg.loss.photom["for"] else []) + (list(range(1, V)) if "target" in cfg.loss.photom["for"] else [])
     if isinstance(gauss, PhotomX0):   # speedups.batched_photom
-      pred_rgb = render_x0_batched(self.model, batch, gauss.x0_hat, rvi, device, dead=gauss.dead)
+      pred_rgb = render_x0_batched(self.model, batch, gauss.x0_hat, rvi, device, dead=gauss.dead,
+                                   fast_gather=speedup(cfg, "fast_gather"))
     else:
       pred = model_forward(self.model, batch, need_render=True, render_view_idx=rvi, gauss=gauss, device=device)
       pred_rgb = pred["rgb"]                                                            # (B, RV, 3, H, W)

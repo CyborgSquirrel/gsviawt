@@ -46,6 +46,7 @@ from diffusion_schedule import LayerAwareSchedule, normalize_colour_noise, sampl
 # the x0 layout, SH_C0 and quat_forms live in gaussians.py (re-exported here: gs_diffusion.CHANNELS, gs_diffusion.SCALE, ...)
 from gaussians import SH_C0, X0_CHANNELS, X0_DIMS, X0_FIELDS, X0_SLICES, quat_forms  # noqa: F401
 from gaussians import OPACITY_FORMS, opacity_decode, opacity_from_logit, opacity_off_value
+import fast_gather
 import gs_dataset
 from gs_dataset import OPENGL_TO_OPENCV, rotate_quats_wxyz
 from gs_decoder import AttentionBlock, apply_rope, rope_cos_sin
@@ -570,13 +571,14 @@ def make_listing(grid_index, source_h5, out_path):
 
 
 # Training-loop speed-ups (conf/speedups/): a config without the group (saved before it existed: old runs resumed, eval_diffusion,
-# tests' own configs) has these, = conf/speedups/all.yaml -- all seven on (speedups=none: the code before them, each switch off).
+# tests' own configs) has these, = conf/speedups/all.yaml -- all eight on (speedups=none: the code before them, each switch off).
 SPEEDUP_DEFAULTS = {"fused_adamw": True, "batched_photom": True, "checkpoint_mid": False, "foreach_ema": True, "clock_sync": "events",
-                    "fast_loss_parts": True, "sparse_x0": True}
+                    "fast_loss_parts": True, "sparse_x0": True, "fast_gather": True}
 
 
 def speedup(cfg, name):
-  """cfg.speedups.<name> (bla/speedups/PLAN.md items 1-7, conf/speedups/); without the key: SPEEDUP_DEFAULTS (all on)."""
+  """cfg.speedups.<name> (bla/speedups/PLAN.md items 1-7, 8 fast_gather: fast_gather.py; conf/speedups/); without the key:
+  SPEEDUP_DEFAULTS (all on)."""
   return OmegaConf.select(cfg, f"speedups.{name}", default=SPEEDUP_DEFAULTS[name])
 
 
@@ -1159,6 +1161,8 @@ class DiTBlock(AttentionBlock):
   per head as qkv lays them out: after the QK-norm, before RoPE (the added term is position-encoded like the rest of q / k, and
   the norm cannot rescale it away); v has no norm. None (no mask_proj, or no mask given): the attention exactly as before."""
 
+  fast_gather = True   # speedups.fast_gather (set per instance by GSDiffusionModel): forward_packed's AdaLN rows' backward
+
   def __init__(self, dim, num_heads, mode, mlp_ratio=4.0, layer_scale_init=1e-4):
     super().__init__(dim, num_heads, mode, mlp_ratio, layer_scale_init)
     self.modulation = nn.Parameter(torch.randn(6, dim) / dim ** 0.5)
@@ -1243,7 +1247,11 @@ class DiTBlock(AttentionBlock):
     frame blocks: N = B * L, one per (sample, layer); ray / global: N = B, the layers' mean). mask: the rows' validity embedding
     (T, dim_m) or None."""
     mod = self.modulation + adaln.float()                                                    # (N, 6, D)
-    row = lambda i: mod[:, i][seg]                                                           # (T, D), gathered when used
+    if self.fast_gather:   # speedups.fast_gather: the same rows, a faster (bit-identical) backward
+      gather = fast_gather.segment_rows(seg, mod.shape[0])
+      row = lambda i: gather(mod[:, i][None])[0]                                             # (T, D), gathered when used
+    else:
+      row = lambda i: mod[:, i][seg]                                                         # (T, D), gathered when used
     h = (self.norm1(x).float() * (1 + row(1)) + row(0)).to(x.dtype)
     x = x + (self.ls1 * self._mix_packed(h, pack, cos_r, sin_r, self._mask_add(mask)) * row(2)).to(x.dtype)
     h = (self.norm2(x).float() * (1 + row(4)) + row(3)).to(x.dtype)
@@ -1260,6 +1268,7 @@ class DiTTrunk(nn.Module):
   MODES = ("frame", "ray", "global")
   ATTENTIONS = ("frame_ray_global", "global")
   FILMS = ("frame", "every")
+  fast_gather = True   # speedups.fast_gather (set per instance by GSDiffusionModel): forward_packed's FiLM rows' backward
 
   def __init__(self, dim, num_layers, num_blocks, num_heads, mlp_ratio=4.0, layer_scale_init=1e-4, checkpoint_activations=False,
                attention="frame_ray_global", film="frame"):
@@ -1342,7 +1351,11 @@ class DiTTrunk(nn.Module):
     b, num_layers = adaln.shape[:2]
     cos, sin = self._rope_tables(int(round(pack.P ** 0.5)), x.device)
     cos_r, sin_r = cos[pack.p], sin[pack.p]                           # RoPE at each row's own patch position
-    films = self._films(num_layers, x.device, lambda v: v[pack.l])   # per block (T, D) each, or None
+    if self.fast_gather:   # speedups.fast_gather: the same rows, a faster (bit-identical) backward
+      film_rows = fast_gather.segment_rows(pack.l, num_layers)
+      films = self._films(num_layers, x.device, lambda v: film_rows(v[None])[0])
+    else:
+      films = self._films(num_layers, x.device, lambda v: v[pack.l])   # per block (T, D) each, or None
     adaln_frame = adaln.reshape(b * num_layers, *adaln.shape[2:])
     adaln_mean = adaln.mean(1)                                        # (B, 6, D)
     for block, cond, gb in zip(self.blocks, self.cond, films):
@@ -1656,6 +1669,8 @@ class SplitBlock(nn.Module):
   patch: the K branch tokens of one kept patch attend to each other only (an explicit K x K softmax). Same init as DiTBlock's per
   branch."""
 
+  fast_gather = True   # speedups.fast_gather (set per instance by GSDiffusionModel): the AdaLN rows' backward
+
   def __init__(self, k, dim, num_heads, mlp_ratio=4.0, layer_scale_init=1e-4, attn="joint"):
     super().__init__()
     if dim % num_heads or (dim // num_heads) % 4:
@@ -1690,7 +1705,11 @@ class SplitBlock(nn.Module):
     rows (row i of branch j is row j T + i; SplitBranchHead.forward's cu_branch); patch: cu / max_len not read."""
     kk, t, d = x.shape
     mod = self.modulation[:, None] + adaln.float()                                           # (K, N, 6, D)
-    row = lambda i: mod[:, :, i][:, seg]                                                     # (K, T, D)
+    if self.fast_gather:   # speedups.fast_gather: the same rows, a faster (bit-identical) backward
+      gather = fast_gather.segment_rows(seg, mod.shape[1])
+      row = lambda i: gather(mod[:, :, i])                                                   # (K, T, D)
+    else:
+      row = lambda i: mod[:, :, i][:, seg]                                                   # (K, T, D)
     h = (_ln(x, self.norm1_w, self.norm1_b).float() * (1 + row(1)) + row(0)).to(x.dtype)
     q, k, v = self.qkv(h, cos_r, sin_r)
     if self.attn == "joint":
@@ -1734,6 +1753,8 @@ class SplitBranchHead(nn.Module):
   branch outputs (B, L, len(self.split_index), H, W) in self.split_index's order (14 channels for one opacity branch). A non-default
   opacity_in is in the state_dict (buffer "opacity_in_mask"): a checkpoint of another opacity_in is refused on load.
   Runs on packed rows always: pack None = every token kept (the dense case), one code path."""
+
+  fast_gather = True   # speedups.fast_gather (set per instance by GSDiffusionModel): the FiLM rows' backward
 
   def __init__(self, feature_dim, num_layers, patch_size=14, dim=1024, num_blocks=9, image_dim=256, mlp_ratio=4.0,
                layer_scale_init=1e-4, t_embed_channels=256, img_token_scale=0.3, checkpoint_activations=False, cond_null="zeros",
@@ -1900,7 +1921,11 @@ class SplitBranchHead(nn.Module):
     cos, sin = self._rope_tables(int(round(p ** 0.5)), x.device)
     cos_r, sin_r = cos[pack.p], sin[pack.p]
     gamma, beta = self.films()
-    gamma, beta = gamma[:, pack.l], beta[:, pack.l]                                          # (K, T, D)
+    if self.fast_gather:   # speedups.fast_gather: the same rows, a faster (bit-identical) backward
+      film_rows = fast_gather.segment_rows(pack.l, l)
+      gamma, beta = film_rows(gamma), film_rows(beta)                                        # (K, T, D)
+    else:
+      gamma, beta = gamma[:, pack.l], beta[:, pack.l]                                        # (K, T, D)
     if self.mid == "none":
       ad = self.adaln(t)                                                                     # (K, B, L, 6, D)
     else:
@@ -2143,6 +2168,10 @@ class GSDiffusionModel(nn.Module):
             in_proj_image_dim=d.get("in_proj_image_dim"), attention=str(d.get("attention", "frame_ray_global")),
             film=str(d.get("film", "frame")), colour_separate=False, mask_attn=mask_attn)
     self.fast_parts = bool(speedup(cfg, "fast_loss_parts"))
+    if not bool(speedup(cfg, "fast_gather")):   # (the default True is the blocks' class attribute)
+      for m in self.modules():
+        if isinstance(m, (DiTBlock, SplitBlock, DiTTrunk, SplitBranchHead)):
+          m.fast_gather = False
     if not bool(speedup(cfg, "checkpoint_mid")):
       for head in (self.head, getattr(self, "corrector", None)):
         if isinstance(head, SplitBranchHead):

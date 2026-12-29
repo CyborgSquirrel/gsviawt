@@ -8,7 +8,8 @@
   5 clock_sync       events: the union of the batches' [start, GPU end] intervals, ~ the synchronizing clock's total
   6 fast_loss_parts  the same parts / counts (exact counts), the loss to rounding, the gradient into the prediction bit for bit
   7 sparse_x0        the scattered dense x0_raw = the dataset's dense one, bit for bit
-  conf/speedups/none.yaml is the code before them; the default (and a config without the key) is all.yaml, all seven on.
+  8 fast_gather      the AdaLN rows' / the photom slot gather's gradients bit for bit (tests/test_fast_gather.py)
+  conf/speedups/none.yaml is the code before them; the default (and a config without the key) is all.yaml, all eight on.
   With diffusion.fill (smooth-fill): sparse + GPU fill = dense + GPU fill bit for bit, fast x0_hit = the full sums', and the batched
   render prunes diffusion.dead_slots' dead slots as the per-item path does."""
 import os
@@ -42,10 +43,10 @@ def test_defaults_are_all_on():
   none = OmegaConf.load(os.path.join(ROOT, "conf", "speedups", "none.yaml"))
   allc = OmegaConf.load(os.path.join(ROOT, "conf", "speedups", "all.yaml"))
   assert dict(allc) == train_gs.SPEEDUP_DEFAULTS == gd.SPEEDUP_DEFAULTS
-  assert set(allc) == set(none) and all(allc[k] != none[k] for k in none)   # all seven switched
+  assert set(allc) == set(none) and all(allc[k] != none[k] for k in none)   # all eight switched
   # none.yaml = the code before the speed-ups (each switch at the value that skips it)
   assert dict(none) == {"fused_adamw": False, "batched_photom": False, "checkpoint_mid": True, "foreach_ema": False,
-                        "clock_sync": "step", "fast_loss_parts": False, "sparse_x0": False}
+                        "clock_sync": "step", "fast_loss_parts": False, "sparse_x0": False, "fast_gather": False}
   for k, v in train_gs.SPEEDUP_DEFAULTS.items():   # a config without the group (old runs resumed, eval_diffusion, tests): all on
     assert train_gs.speedup(OmegaConf.create({}), k) == v
   assert train_gs.speedup is gd.speedup
