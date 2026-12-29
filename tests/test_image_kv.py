@@ -364,7 +364,7 @@ def test_model_loss_sampler_and_round_trip(arch, tmp_path):
     _model(**ARCHS[arch]).load_state_dict(m.state_dict(), strict=True)
 
 
-# ---------------------------------------------------------------- full size: hybrid B at 1024 / 2048 and the narrow 768 / 1536
+# ---------------------------------------------------------------- full size: hybrid B at 1024 / 2048 and the narrow 768 / 1536, 512 / 1024
 
 def hybrid_b(dim, mid_dim, image_cond="kv", **kw):
   return gd.SplitBranchHead(1024, 6, 14, dim=dim, image_dim=256, mid="merged", in_blocks=2, mid_blocks=4, mid_dim=mid_dim,
@@ -375,7 +375,7 @@ def n_params(m):
   return sum(p.numel() for p in m.parameters())
 
 
-@pytest.mark.parametrize("dim,mid_dim", [(1024, 2048), (768, 1536)])
+@pytest.mark.parametrize("dim,mid_dim", [(1024, 2048), (768, 1536), (512, 1024)])
 def test_full_size_layout(dim, mid_dim):
   with torch.device("meta"):
     h, base = hybrid_b(dim, mid_dim), hybrid_b(dim, mid_dim, "concat")
@@ -413,7 +413,7 @@ def test_varlen_bf16_matches_fp32(mid):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (varlen flash)")
-@pytest.mark.parametrize("dim,mid_dim", [(1024, 2048), (768, 1536)])
+@pytest.mark.parametrize("dim,mid_dim", [(1024, 2048), (768, 1536), (512, 1024)])
 def test_full_size_cuda_forward_backward(dim, mid_dim):
   """The real layout (36 x 36 patches, 6 layers, first_rest's 2 sets) on CUDA in bf16, checkpointed: finite, the image K / V of
   every block trained; bf16 vs fp32 of the same weights."""
