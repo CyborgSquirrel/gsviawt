@@ -457,12 +457,21 @@ diffusion:
     # speed variants (bla/geo_desc/speed; the defaults = the channels as above): mode concat (appended: head dim 64 + dim, which
     # the flash kernel runs in its 96 bucket, ~1.5x the attention) | add (added into the last `dim` q / k channels after RoPE,
     # head dim stays 64; both maps zero-initialized). blocks: all | mid | branch (a split head's middle / branch blocks only) |
-    # a list of block indices (trunk blocks; split: branch blocks, then middle blocks).
+    # a list of block indices (trunk blocks; split: branch blocks, then middle blocks). mode reserve (split heads only, dim 8,
+    # heads all): head dim stays 64, 8 channels of every head reserved for the descriptor (the RoPE pairs i = 14, 15 of the row and
+    # column halves: channels 14 15 30 31 46 47 62 63; content q / k on the other 56, QK-norm over those): replaced by W_q g + b_q /
+    # W_k g, not rotated, not normed, softmax scale 1/8 (gs_diffusion.GEO_RESERVE_CHANNELS).
     mode: concat
     blocks: all
     # inject: qk (the q / k channels above) | residual (x <- x + W_g g before every block's norm -- feeding q, k, v and the MLP --
     # a zero-initialized per-block Linear(G, width) with bias, per branch in split blocks; no q / k channels, head dim 64) | both
     inject: qk
+    # kind pointnet only (the defaults = the PointNet above): min_hits null / 0 = no gating (every kept token canonicalized and
+    # pooled, degenerate 1-2 point / collinear sets in a deterministic camera-based frame: geo_desc._robust_frame);
+    # point_valid_input false = the per-point MLP reads only the canonical xyz (3 -> 64 -> 128; points that do not exist still
+    # never enter the pool); too_few false = no too_few extra (132 numbers)
+    point_valid_input: true
+    too_few: true
   # Split branches (MMDiT-style): instead of the single trunk, 4 transformers of width dim (heads of 64) x num_blocks, one per
   # channel group -- offset + opacity | sh_dc + opacity | scale + opacity | rotation -- each with its own input projection
   # (image features -> image_dim, its 4 x patch^2 noisy values -> dim - image_dim, + a learned branch embedding), AdaLN

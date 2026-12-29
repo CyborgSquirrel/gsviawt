@@ -1589,11 +1589,13 @@ class DiffusionHead(nn.Module):
     gd = geo_desc_mod.normalize_geo_desc(geo_desc)
     self.geo_desc = gd["enabled"]
     if self.geo_desc:
+      if gd.get("mode") == "reserve":
+        raise ValueError("diffusion.geo_desc mode reserve: split heads only (SplitBlock), not the trunk")
       with torch.random.fork_rng(devices=[]):
         if gd["kind"] == "pointnet":   # the learned descriptor (geo_desc.PointNetDesc), shared by every block
-          self.geo_net = geo_desc_mod.PointNetDesc()
+          self.geo_net = geo_desc_mod.point_net(gd)
         qk, res = geo_desc_mod.injects(gd)
-        self.trunk.add_geo_desc(geo_desc_mod.kind_dim(gd["kind"]), gd["dim"], gd["heads"], gd.get("mode", "concat"),
+        self.trunk.add_geo_desc(geo_desc_mod.kind_dim(gd), gd["dim"], gd["heads"], gd.get("mode", "concat"),
                                 gd.get("blocks", "all"), qk, res)
 
   def _read(self, h):
@@ -1798,6 +1800,38 @@ def _ln(x, w, b, eps=1e-5):
   return F.layer_norm(x, (x.shape[-1],), eps=eps) * w.reshape(shape) + b.reshape(shape)
 
 
+# diffusion.geo_desc mode reserve: the 8 reserved q / k channels of a 64-wide head -- rope_cos_sin pairs channel c with c + 16 within
+# each 32-wide half (row half 0-31, column half 32-63), pair i at frequency 100 ** (-i / 16); the reserved ones are pairs i = 14, 15
+# of both halves (the lowest frequencies: (14, 30), (15, 31) row, (46, 62), (47, 63) column), = positions 14, 15 of every 16-chunk.
+GEO_RESERVE_CHANNELS = (14, 15, 30, 31, 46, 47, 62, 63)
+
+
+def _content_ln_reserve(z, w, b, eps=1e-5):
+  """mode reserve's QK-norm: LayerNorm (per-branch affine w, b (K, 64)) over the 56 content channels of z (K, T, heads, 64) --
+  every channel but GEO_RESERVE_CHANNELS, which come out 0 (RoPE keeps them 0: their pairs are closed)."""
+  kk, hd = w.shape
+  if hd != 64:
+    raise ValueError(f"diffusion.geo_desc mode reserve: heads of 64, got {hd}")
+  c = lambda x: x.unflatten(-1, (4, 16))[..., :14].flatten(-2)                              # (..., 64) -> (..., 56)
+  zc = F.layer_norm(c(z), (56,), eps=eps) * c(w)[:, None, None] + c(b)[:, None, None]
+  return F.pad(zc.unflatten(-1, (4, 14)), (0, 2)).flatten(-2)
+
+
+def geo_reserve(q, k, qg, kg):
+  """mode reserve: q, k (..., heads, 64) with their reserved channels 0 -> those channels REPLACED by qg / kg (..., heads, 8), in
+  GEO_RESERVE_CHANNELS' order (not rotated, not normalized)."""
+  def put(z, g):
+    full = F.pad(g.to(z.dtype).unflatten(-1, (4, 2)), (14, 0)).flatten(-2)                  # (..., 64): g at positions 14, 15 of each 16
+    return torch.where(_reserve_mask(z.device), full, z)
+  return put(q, qg), put(k, kg)
+
+
+def _reserve_mask(device):
+  m = torch.zeros(64, dtype=torch.bool, device=device)
+  m[list(GEO_RESERVE_CHANNELS)] = True
+  return m
+
+
 class SplitBlock(nn.Module):
   """K DiTBlocks (global attention) side by side, stacked parameters (K, ...): each branch its own AdaLN modulation, norms,
   qkv (no bias), QK-norm, out-proj, MLP and LayerScales. attn joint: the attention is ONE softmax over the union of all branches'
@@ -1863,7 +1897,10 @@ class SplitBlock(nn.Module):
     """h (K, T, D) -> q, k, v (K, T, heads, hd): the projection, the QK-norm, RoPE at the rows' patch positions (cos_r (T, hd))."""
     kk, t, d = h.shape
     q, k, v = _bmm(h, self.qkv_w).reshape(kk, t, 3, self.num_heads, d // self.num_heads).unbind(2)
-    q, k = _ln(q, self.q_norm_w, self.q_norm_b), _ln(k, self.k_norm_w, self.k_norm_b)
+    if getattr(self, "geo_mode", None) == "reserve":   # (the content on 56 channels, the reserved 8 zero: geo_reserve fills them)
+      q, k = _content_ln_reserve(q, self.q_norm_w, self.q_norm_b), _content_ln_reserve(k, self.k_norm_w, self.k_norm_b)
+    else:
+      q, k = _ln(q, self.q_norm_w, self.q_norm_b), _ln(k, self.k_norm_w, self.k_norm_b)
     return apply_rope(q, cos_r, sin_r), apply_rope(k, cos_r, sin_r), v
 
   def forward(self, x, cos_r, sin_r, adaln, seg, cu, max_len, geo=None):
@@ -1885,7 +1922,10 @@ class SplitBlock(nn.Module):
     qg = kg = None
     if geo is not None:   # the geometry channels, (K, T, heads, dim) each, put through the joint / flat reshapes as q / k
       qg, kg = self.geo_qk(geo)
-      if self.attn == "patch":   # (the explicit softmax: no padding)
+      if self.geo_mode == "reserve":   # (into the reserved channels: then plain head-dim-64 attention, scale 1 / 8)
+        q, k = geo_reserve(q, k, qg, kg)
+        qg = kg = None
+      elif self.attn == "patch":   # (the explicit softmax: no padding)
         q, k = geo_channels(q, k, qg, kg, self.geo_mode)
     attend = lambda q, k, v, qg, kg: (segment_attention(q, k, v, cu, max_len) if qg is None else
                                       geo_segment_attention(q, k, v, qg, kg, cu, max_len, self.geo_heads, self.geo_mode))
@@ -2010,16 +2050,16 @@ class SplitBranchHead(nn.Module):
       heads = gd["heads"]
       with torch.random.fork_rng(devices=[]):
         if gd["kind"] == "pointnet":
-          self.geo_net = geo_desc_mod.PointNetDesc()
+          self.geo_net = geo_desc_mod.point_net(gd)
         allb = list(self.blocks) + list(getattr(self, "mid_blocks", []))
         on = geo_desc_mod.geo_block_mask(gd.get("blocks", "all"), len(self.blocks), len(allb) - len(self.blocks))
         qk, res = geo_desc_mod.injects(gd)
         for block, o in zip(allb, on):
           if o and qk:
-            block.add_geo_desc(geo_desc_mod.kind_dim(gd["kind"]), gd["dim"], block.num_heads if heads == "all" else int(heads),
+            block.add_geo_desc(geo_desc_mod.kind_dim(gd), gd["dim"], block.num_heads if heads == "all" else int(heads),
                                gd.get("mode", "concat"))
           if o and res:
-            block.add_geo_res(geo_desc_mod.kind_dim(gd["kind"]))
+            block.add_geo_res(geo_desc_mod.kind_dim(gd))
 
   def _rope_tables(self, grid, device):
     key = (grid, device)

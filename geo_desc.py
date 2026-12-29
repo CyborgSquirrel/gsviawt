@@ -29,7 +29,14 @@ once per sample and reuses it at every step.
 
 source (which points): hits = the token's real hits only | ffill = World Tracing's forward-fill rule (wt_infer_layers
 dedupe_forward_fill undoes it): a pixel without a hit at layer l takes its layer l - 1 point (recursively: the pixel's deepest hit
-at or above l); a pixel without a layer-0 hit stays empty. Layer 0 is the same either way."""
+at or above l); a pixel without a layer-0 hit stays empty. Layer 0 is the same either way. (Literally the code keeps a real hit
+at l even without one above it; depth peels are nested -- 0 violations in the 300 data-check volumes -- so that never occurs.)
+
+The ungated PointNet variant (min_hits null / 0, point_valid_input false, too_few false; defaults = the above): every kept token
+(>= 1 real hit, so >= 1 point) is canonicalized (_robust_frame: a deterministic frame for 1-2 point / collinear sets) and pooled by
+the PointNet on its canonical xyz only (3 -> 64 -> 128, LayerNorm), ++ tilt_up, tilt_view, hit_frac, fill_frac (132 numbers). A
+pixel with no point (no hit at that layer or above it, source ffill; no hit there, source hits) is not a point: it never enters
+the per-point MLP or the max-pool -- the only use of the validity bits."""
 
 import torch
 import torch.nn as nn
@@ -42,10 +49,21 @@ GEO_DIM = len(GEO_FEATURES)
 N_SHAPE = 7          # the first seven: zeroed (after the normalization) on a degenerate token
 GEO_SOURCES = ("hits", "ffill")
 GEO_DESC_DEFAULTS = dict(enabled=False, kind="hand", source="hits", min_hits=8, dim=8, heads="all", mode="concat",
-                         blocks="all", inject="qk")   # diffusion.geo_desc without the key: off
+                         blocks="all", inject="qk", point_valid_input=True, too_few=True)   # diffusion.geo_desc without the key: off
+# kind pointnet only (bla/geo_desc ffill variant; the defaults = the PointNet as before): min_hits null / 0 = NO gating (every kept
+# token -- every token with >= 1 point -- is canonicalized and pooled, however few points it has; degenerate point sets get the
+# deterministic fallback frame of _robust_frame); point_valid_input false = the per-point MLP reads only the canonical xyz
+# (3 -> 64 -> 128, no validity channel; the points that do not exist are still left out of the max-pool); too_few false = the
+# too_few extra dropped (4 extras: tilt_up, tilt_view, hit_frac, fill_frac -> 132 numbers).
 # mode: concat = the channels appended to q / k (head dim 64 + dim: the flash kernel's 96 bucket) | add = added into the last `dim`
 # channels of q / k (head dim stays 64; both maps zero-initialized). blocks: which blocks get them (geo_block_mask).
-GEO_MODES = ("concat", "add")
+GEO_MODES = ("concat", "add", "reserve")
+# mode reserve (split heads only; dim 8, heads all): head dim stays 64 and 8 of each head's 64 q / k channels are RESERVED for the
+# descriptor -- the content q / k live on the other 56 (the QK-norm over those 56, RoPE on the full layout), the reserved channels
+# carry q = W_q g + b_q, k = W_k g (replaced, not added; not rotated, not normalized; init as concat's: W_q, b_q zero, W_k default),
+# softmax scale 1 / 8: logit = content(56) . / 8 + q_g . k_g / 8. The reserved channels (gs_diffusion.GEO_RESERVE_CHANNELS) are the
+# two lowest-frequency RoPE pairs of each 32-wide half (row i = 14, 15 and column i = 14, 15: channels 14, 30 | 15, 31 | 46, 62 |
+# 47, 63, so every pair is closed under RoPE); those 4 RoPE pairs are given up, the content keeps pairs i = 0..13 per half.
 # inject: where the descriptor goes -- qk (the q / k channels above) | residual (x <- x + W_g g before each block's norm, a
 # zero-initialized per-block (per-branch) Linear(G, width) with bias: feeds q, k, v and the MLP; no q / k channels) | both
 GEO_INJECTS = ("qk", "residual", "both")
@@ -71,14 +89,17 @@ def normalize_geo_desc(g):
   unknown = sorted(set(g) - set(GEO_DESC_DEFAULTS))
   if unknown:
     raise ValueError(f"diffusion.geo_desc: unknown keys {unknown}")
-  out = {"enabled": bool(g["enabled"]), "kind": str(g["kind"]), "source": str(g["source"]), "min_hits": int(g["min_hits"]),
-         "dim": int(g["dim"])}
+  out = {"enabled": bool(g["enabled"]), "kind": str(g["kind"]), "source": str(g["source"]),
+         "min_hits": 0 if g["min_hits"] is None else int(g["min_hits"]), "dim": int(g["dim"])}
   if out["kind"] not in ("hand", "pointnet"):
     raise ValueError(f"diffusion.geo_desc.kind must be hand or pointnet, got {out['kind']!r}")
   if out["source"] not in GEO_SOURCES:
     raise ValueError(f"diffusion.geo_desc.source must be one of {GEO_SOURCES}, got {out['source']!r}")
-  if out["min_hits"] < 3:
-    raise ValueError(f"diffusion.geo_desc.min_hits must be >= 3 (a covariance needs 3 points), got {out['min_hits']}")
+  if out["min_hits"] == 0:
+    if out["kind"] != "pointnet":
+      raise ValueError("diffusion.geo_desc.min_hits null / 0 (no gating): kind pointnet only (the hand features need >= 3 points)")
+  elif out["min_hits"] < 3:
+    raise ValueError(f"diffusion.geo_desc.min_hits must be >= 3 (a covariance needs 3 points) or null / 0 (off), got {out['min_hits']}")
   if out["dim"] < 1:
     raise ValueError(f"diffusion.geo_desc.dim must be >= 1, got {out['dim']}")
   heads = g["heads"]
@@ -94,6 +115,9 @@ def normalize_geo_desc(g):
     raise ValueError(f"diffusion.geo_desc.mode must be one of {GEO_MODES}, got {mode!r}")
   if mode != "concat":
     out["mode"] = mode
+  if mode == "reserve" and (out["dim"] != 8 or heads != "all"):
+    raise ValueError(f"diffusion.geo_desc.mode reserve: dim 8 and heads all (the 8 reserved channels of every head), got dim "
+                     f"{out['dim']}, heads {heads!r}")
   blocks = g["blocks"]
   if isinstance(blocks, str):
     if blocks not in GEO_BLOCKS:
@@ -109,6 +133,14 @@ def normalize_geo_desc(g):
     raise ValueError(f"diffusion.geo_desc.inject must be one of {GEO_INJECTS}, got {inject!r}")
   if inject != "qk":
     out["inject"] = inject
+  for key in ("point_valid_input", "too_few"):   # (kind pointnet only; at the default left out, as above)
+    v = g[key]
+    if not isinstance(v, bool):
+      raise ValueError(f"diffusion.geo_desc.{key} must be true or false, got {v!r}")
+    if v is not GEO_DESC_DEFAULTS[key]:
+      if out["kind"] != "pointnet":
+        raise ValueError(f"diffusion.geo_desc.{key}: kind pointnet only")
+      out[key] = v
   return out
 
 
@@ -188,16 +220,66 @@ def _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits, flat=None):
   fp = (patch_size * c[..., 2].clamp_min(1e-6) / fx)                                      # (B, L, P) the footprint at the centroid
   y = (pts - c[..., None, :]) / fp[..., None, None] * w[..., None]                        # centred, in footprints, 0 off the points
   cov = torch.einsum("...si,...sj->...ij", y, y) / n.clamp_min(1)[..., None, None]        # (B, L, P, 3, 3)
-  valid = n >= max(3, int(min_hits))
+  robust = int(min_hits) == 0   # diffusion.geo_desc.min_hits null / 0: no gating, every token with >= 1 point (_robust_frame)
+  valid = n >= (1 if robust else max(3, int(min_hits)))
   cov = torch.where(valid[..., None, None], cov, torch.eye(3, device=cov.device))         # (eigh of a well-posed matrix everywhere)
   evals, evecs = torch.linalg.eigh(cov)                                                   # ascending: l3, l2, l1
   normal = evecs[..., :, 0]
   flip = ((normal * c).sum(-1) > 0)[..., None]                                            # toward the camera (at the origin)
   evecs = torch.cat([torch.where(flip, -normal, normal)[..., None], evecs[..., 1:]], dim=-1)
+  if robust:
+    evecs = _robust_frame(evals, evecs, c)
   normal = evecs[..., :, 0]
   ray = c / c.norm(dim=-1, keepdim=True).clamp_min(1e-12)
   return {"pts": pts, "ok": ok, "y": y, "n": n, "n_real": n_real, "c": c, "valid": valid, "evals": evals, "evecs": evecs,
           "tilt_up": normal[..., 1].abs(), "tilt_view": (normal * ray).sum(-1).abs()}
+
+
+EPS_POINT = 1e-10   # _robust_frame: l1 (footprints^2) at or below this = a point (rms spread <= 1e-5 footprints): 1 point, coincident
+EPS_LINE = 1e-4     # l2 / l1 at or below this = collinear (width <= 1 % of the length): 2 points, one pixel row of a plane, ...
+
+
+def _unit_perp(u, a, *fallbacks):
+  """u minus its component along the unit a, normalized; when that is (nearly) 0 (u parallel to a), the next fallback (each (3,))
+  likewise. u, a (..., 3)."""
+  out = bad = None
+  for f in (u, *fallbacks):
+    f = f.expand_as(a)
+    w = f - (f * a).sum(-1, keepdim=True) * a
+    nw = w.norm(dim=-1, keepdim=True)
+    w, small = w / nw.clamp_min(1e-12), nw < 1e-6
+    if out is None:
+      out, bad = w, small
+    else:
+      out, bad = torch.where(bad, w, out), bad & small
+  return out
+
+
+def _robust_frame(evals, evecs, c):
+  """min_hits null / 0 (no gating): the canonical frame of EVERY point set, degenerate ones included, deterministic -- evecs'
+  columns (normal, middle, major) replaced by rank (the covariance's eigenvalues l3 <= l2 <= l1, in footprints^2):
+    point  (l1 <= EPS_POINT: 1 point, or coincident points): normal = the unit ray from the centroid to the camera (-c / |c|),
+           major = the camera's +x with its normal component removed (fallback +y);
+    line   (l2 <= EPS_LINE l1: 2 points, collinear points): major = the line direction (the largest eigenvector), normal = the
+           camera direction with its major component removed (the plane through the line facing the camera; a line along the
+           ray: the camera's +y / +x instead);
+    else   the eigenframe as before (normal = the smallest eigenvector toward the camera, major the largest);
+  middle = normal x major. The scale needs no fallback: the points are in patch footprints at the centroid's depth, a function of
+  the depth only (never of the points' spread), so 1-2 point sets stay O(1) (a single point: all zeros). The major axis' sign:
+  canonical_points (the third moment, with a camera tie-break)."""
+  l1, l2 = evals[..., 2].clamp_min(0), evals[..., 1].clamp_min(0)
+  point = (l1 <= EPS_POINT)[..., None]
+  line = ~point & (l2 <= EPS_LINE * l1)[..., None]
+  dev = c.device
+  ex, ey, ez = torch.eye(3, device=dev)
+  cn = c.norm(dim=-1, keepdim=True)
+  view = torch.where(cn > 1e-12, -c / cn.clamp_min(1e-12), -ez)                          # toward the camera (no point: -z, unread)
+  major_e, normal_e = evecs[..., :, 2], evecs[..., :, 0]
+  n_line = _unit_perp(view, major_e, ey, ex)
+  a_pt = _unit_perp(ex, view, ey)
+  normal = torch.where(point, view, torch.where(line, n_line, normal_e))
+  major = torch.where(point, a_pt, major_e)
+  return torch.stack([normal, torch.linalg.cross(normal, major), major], dim=-1)
 
 
 @torch.no_grad()
@@ -304,8 +386,14 @@ def canonical_points(xyz_cam, hit, K, patch_size, source="hits", min_hits=8, fla
     g = _patch_geometry(xyz_cam, hit, K, patch_size, source, min_hits, flat)
     e = g["evecs"]
     nrm, ax = e[..., :, 0], e[..., :, 2]                                                  # (B, L, P, 3) each
-    third = (torch.einsum("...si,...i->...s", g["y"], ax) ** 3).sum(-1)                  # (off the points y is 0)
-    ax = torch.where((third < 0)[..., None], -ax, ax)
+    proj = torch.einsum("...si,...i->...s", g["y"], ax)
+    third = (proj ** 3).sum(-1)                                                           # (off the points y is 0)
+    neg = third < 0
+    if int(min_hits) == 0:   # no gating: a (near-)zero third moment (1 or 2 points, symmetric sets) -> the camera tie-break, ax . +x >= 0
+      tie = third.abs() <= 1e-6 * (proj.abs() ** 3).sum(-1)                              # (also 0 <= 0: a single point)
+      ref = torch.where(ax[..., 0].abs() > 1e-6, ax[..., 0], torch.where(ax[..., 1].abs() > 1e-6, ax[..., 1], ax[..., 2]))
+      neg = torch.where(tie, ref < 0, neg)
+    ax = torch.where(neg[..., None], -ax, ax)
     frame = torch.stack([ax, torch.linalg.cross(nrm, ax), nrm], dim=-1)                  # columns x, y, z
     local = torch.einsum("...si,...ij->...sj", g["y"], frame)                            # (B, L, P, S, 3)
     ok = g["ok"] & g["valid"][..., None]
@@ -322,19 +410,26 @@ class PointNetDesc(nn.Module):
   of every token (one batched matmul), a masked max-pool over the token's valid points (an invalid point never wins), LayerNorm
   (no affine) -> 128; a too-few token's 128 are 0; then the 5 extras concatenated -> (..., 133) = GEO_DIM_POINTNET."""
 
-  def __init__(self, width=POINTNET_WIDTH):
+  def __init__(self, width=POINTNET_WIDTH, point_valid_input=True, too_few=True):
+    """point_valid_input false (diffusion.geo_desc.point_valid_input): the per-point MLP reads the canonical xyz only, Linear(3, 64)
+    (the validity channel is still the max-pool's mask: a point that does not exist never enters); too_few false: the too_few
+    extra dropped (width + 4 out)."""
     super().__init__()
-    self.mlp = nn.Sequential(nn.Linear(4, 64), nn.ReLU(), nn.Linear(64, width), nn.ReLU())
+    self.point_valid_input, self.too_few = bool(point_valid_input), bool(too_few)
+    self.mlp = nn.Sequential(nn.Linear(4 if self.point_valid_input else 3, 64), nn.ReLU(), nn.Linear(64, width), nn.ReLU())
     self.width = width
 
   def forward(self, pts, extras):
-    """pts (..., S, 4), extras (..., 5) -> (..., width + 5) float32."""
+    """pts (..., S, 4), extras (..., 5) -> (..., width + 5) float32 (too_few false: width + 4)."""
     ok = pts[..., 3] > 0.5                                                                # (..., S)
-    f = self.mlp(pts.to(self.mlp[0].weight.dtype))                                        # (..., S, width)
+    x = pts if self.point_valid_input else pts[..., :3]
+    f = self.mlp(x.to(self.mlp[0].weight.dtype))                                          # (..., S, width)
     f = f.masked_fill(~ok[..., None], float("-inf")).amax(-2)
     has = ok.any(-1, keepdim=True)
     f = torch.where(has, f, 0.0).float()
     f = torch.where(has, F.layer_norm(f, (self.width,)), 0.0)
+    if not self.too_few:
+      extras = extras[..., :POINTNET_EXTRAS.index("too_few")]
     return torch.cat([f, extras.float()], dim=-1)
 
 
@@ -343,8 +438,18 @@ GEO_DIM_POINTNET = POINTNET_WIDTH + len(POINTNET_EXTRAS)
 
 
 def kind_dim(kind):
-  """The descriptor width the q / k maps read: hand GEO_DIM (10), pointnet 133."""
+  """The descriptor width the q / k maps read: hand GEO_DIM (10), pointnet 133 (too_few false: 132). kind: the kind name or a
+  normalize_geo_desc dict."""
+  if isinstance(kind, dict):
+    if kind["kind"] == "pointnet" and not kind.get("too_few", True):
+      return GEO_DIM_POINTNET - 1
+    kind = kind["kind"]
   return GEO_DIM if kind == "hand" else GEO_DIM_POINTNET
+
+
+def point_net(gd):
+  """The head's PointNetDesc of a normalize_geo_desc dict (kind pointnet)."""
+  return PointNetDesc(point_valid_input=gd.get("point_valid_input", True), too_few=gd.get("too_few", True))
 
 
 def head_features(head, geo, pack=None):
