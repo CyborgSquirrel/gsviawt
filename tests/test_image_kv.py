@@ -439,3 +439,21 @@ def test_full_size_cuda_forward_backward(dim, mid_dim):
   with torch.no_grad():
     ref = head(feats, x_net, t, pack)
   assert rel(out.float(), ref) < 0.03
+
+
+@pytest.mark.parametrize("dim", [1024, 768])
+def test_full_size_plain_split8_layout(dim):
+  """The plain split head (mid none, 8 joint branch blocks) with kv: heads of 64, the noise-only input at the full width, one image
+  K / V per block (shared by the branches); the concat model at 1024 is the plain split 8 run's 449,053,760."""
+  kw = dict(dim=dim, num_blocks=8, image_dim=256, attn_pattern="joint", opacity_in=("offset", "colour", "scale"))
+  with torch.device("meta"):
+    h = gd.SplitBranchHead(1024, 6, 14, image_cond="kv", image_layers=(0, 1), **kw)
+    base = gd.SplitBranchHead(1024, 6, 14, **kw)
+  assert h.mid == "none" and len(h.blocks) == 8 and all(b.num_heads == dim // 64 and b.attn == "joint" for b in h.blocks)
+  assert h.in_noise_w.shape == (4, 784, dim) and not hasattr(h, "in_image_w") and h.out_w.shape == (4, dim, 784)
+  assert all(b.img_kv_w.shape == (2048, 2 * dim) for b in h.blocks)
+  added = sum(p.numel() for n, p in h.named_parameters() if ".img_" in n)
+  assert n_params(h) == n_params(base) - 1_049_600 + 4 * 785 * 256 + added
+  if dim == 1024:
+    assert n_params(base) == 449_053_760
+  print(f"\nplain split 8 x {dim}: concat {n_params(base):,} kv {n_params(h):,} (added image K/V {added:,})")
